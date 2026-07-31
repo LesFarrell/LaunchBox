@@ -1,0 +1,39 @@
+#ifndef LAUNCHER_JSON_H
+#define LAUNCHER_JSON_H
+
+#include <stdbool.h>
+#include <windows.h>
+
+typedef struct {
+    wchar_t *category;
+    wchar_t *title;
+    wchar_t *description;
+    wchar_t *command;
+    wchar_t *arguments;
+    wchar_t *working_directory;
+    wchar_t **script_lines;
+    int script_count;
+    bool run_hidden;
+    bool keep_open;
+    bool elevated;
+} Entry;
+
+typedef struct {
+    Entry *items;
+    int count;
+    int capacity;
+} EntryList;
+
+typedef enum {
+    JSON_LOAD_OK = 0,
+    JSON_LOAD_READ_ERROR,
+    JSON_LOAD_PARSE_ERROR,
+    JSON_LOAD_EMPTY
+} JsonLoadStatus;
+
+void free_entry(Entry *entry);
+void free_entries(EntryList *list);
+JsonLoadStatus load_entries_from_file(const wchar_t *config_path, EntryList *out_entries);
+bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries);
+
+#endif

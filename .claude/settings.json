@@ -1,0 +1,29 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rm -f /c/Users/Les.Farrell/AppData/Local/Temp/launcher_test_*.txt)",
+      "Bash(rm -f \"/c/Windows/Temp/out.txt\")",
+      "PowerShell(& \"C:\\\\Users\\\\LES~1.FAR\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-Les-Farrell-OneDrive---Forsberg-Services-Ltd-Documents-Launcher\\\\36ba56fb-2de2-4de0-93b5-d0e6bd449125\\\\scratchpad\\\\launcher_test\\\\drive_ui.ps1\")",
+      "PowerShell(Get-Process launcher -ErrorAction SilentlyContinue)",
+      "Bash(./build_launcher.bat)",
+      "Bash(ls -la /c/Users/Les.Farrell/AppData/Local/Temp/launcher_test_*.txt 2>&1)",
+      "Read(//c/Users/Les.Farrell/AppData/Local/Temp/**)",
+      "PowerShell(Start-Process \".\\\\launchbox.exe\")",
+      "PowerShell(Get-Process launchbox -ErrorAction SilentlyContinue)",
+      "PowerShell(Stop-Process -Name launchbox -Force -ErrorAction SilentlyContinue)",
+      "Bash(zig cc *)",
+      "Bash(cp launchbox.exe launchbox_baseline.exe)",
+      "Bash(zig rc *)",
+      "Bash(cmd.exe /c \"zig cc -municode -Oz -s -g0 -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident -fmerge-all-constants -Wl,--gc-sections -Wl,--icf=all -Wl,--build-id=none -Wl,--subsystem,windows -o launchbox_test.exe launchbox.c json.c launchbox_res.obj -luser32 -lgdi32 -lshell32 -lcomctl32 -lshlwapi\")",
+      "Bash(cmd.exe /c start \"\" launchbox_test.exe)",
+      "Bash(tasklist)",
+      "PowerShell(Stop-Process -Id 61392 -Force -ErrorAction SilentlyContinue)",
+      "Bash(cmd.exe /c build_launchbox.bat)",
+      "PowerShell(cd \"c:\\\\Users\\\\Les.Farrell\\\\OneDrive - Forsberg Services Ltd\\\\Documents\\\\Launcher\"; Start-Process \".\\\\launchbox.exe\"; Start-Sleep -Seconds 2; $p = Get-Process | Where-Object { $_.ProcessName -eq \"launchbox\" }; $p | Select-Object ProcessName, Id; if \\($p\\) { Stop-Process -Id $p.Id -Force })",
+      "Bash(zig version *)",
+      "PowerShell(& .\\\\build_launchbox.bat 2>&1)",
+      "Bash(powershell.exe -Command ' *)",
+      "Bash(echo \"EXIT: $?\")"
+    ]
+  }
+}

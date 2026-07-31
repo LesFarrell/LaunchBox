@@ -1,0 +1,14 @@
+[
+  {
+    "title": "",
+    "description": "",
+    "category": "",
+    "command": "",
+    "arguments": "",
+    "script": [],
+    "workingDirectory": "",
+    "runHidden": false,
+    "keepOpen": false,
+    "requiresAdmin": false
+  }
+]
