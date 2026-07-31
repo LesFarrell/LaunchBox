@@ -34,20 +34,6 @@ typedef struct {
     bool done;
 } PromptState;
 
-static WNDPROC g_edit_orig_proc;
-
-static LRESULT CALLBACK prompt_edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (msg == WM_KEYDOWN && wParam == VK_RETURN) {
-        PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_PROMPT_OK, BN_CLICKED), 0);
-        return 0;
-    }
-    if (msg == WM_KEYDOWN && wParam == VK_ESCAPE) {
-        PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_PROMPT_CANCEL, BN_CLICKED), 0);
-        return 0;
-    }
-    return CallWindowProcW(g_edit_orig_proc, hwnd, msg, wParam, lParam);
-}
-
 static void prompt_create_fonts(PromptState *ps) {
     ps->font_label = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -73,18 +59,17 @@ static void prompt_destroy_gdi(PromptState *ps) {
 
 static void prompt_create_controls(HWND hwnd, PromptState *ps) {
     ps->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                 16, 34, PROMPT_W - 32, 24, hwnd, (HMENU)(INT_PTR)IDC_PROMPT_EDIT,
                                 NULL, NULL);
     SendMessageW(ps->edit, WM_SETFONT, (WPARAM)ps->font_label, TRUE);
-    g_edit_orig_proc = (WNDPROC)SetWindowLongPtrW(ps->edit, GWLP_WNDPROC, (LONG_PTR)prompt_edit_subclass_proc);
 
     ps->btn_ok = CreateWindowExW(0, L"BUTTON", L"OK",
-                                  WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
                                   PROMPT_W - 2 * (PROMPT_BTN_W + 12), 70, PROMPT_BTN_W, PROMPT_BTN_H,
                                   hwnd, (HMENU)(INT_PTR)IDC_PROMPT_OK, NULL, NULL);
     ps->btn_cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
-                                      WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                       PROMPT_W - (PROMPT_BTN_W + 12), 70, PROMPT_BTN_W, PROMPT_BTN_H,
                                       hwnd, (HMENU)(INT_PTR)IDC_PROMPT_CANCEL, NULL, NULL);
 }
@@ -92,7 +77,7 @@ static void prompt_create_controls(HWND hwnd, PromptState *ps) {
 static void prompt_draw_button(PromptState *ps, const DRAWITEMSTRUCT *dis, bool hovered) {
     wchar_t text[32];
     HBRUSH brush = hovered ? ps->brush_bg_card_hov : ps->brush_bg_card;
-    HPEN pen = CreatePen(PS_SOLID, 1, ps->colors->border);
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? ps->colors->accent : ps->colors->border);
     HGDIOBJ old_brush = SelectObject(dis->hDC, brush);
     HGDIOBJ old_pen = SelectObject(dis->hDC, pen);
     RECT r = dis->rcItem;
@@ -270,6 +255,14 @@ static void prompt_run_modal_loop(HWND owner, HWND hwnd, PromptState *ps) {
 
     while (!ps->done && GetMessageW(&msg, NULL, 0, 0)) {
         if (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_PROMPT_OK, BN_CLICKED), 0);
+                continue;
+            }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_PROMPT_CANCEL, BN_CLICKED), 0);
+                continue;
+            }
             if (IsDialogMessageW(hwnd, &msg)) continue;
         }
         TranslateMessage(&msg);
@@ -372,8 +365,9 @@ static void message_create_controls(HWND hwnd, MessageState *ms, int window_cont
 
     for (i = 0; i < ms->button_count; ++i) {
         int id = 600 + i;
-        ms->buttons[i] = CreateWindowExW(0, L"BUTTON", ms->button_labels[i],
-                                          WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+        DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW |
+                      (i == 0 ? BS_DEFPUSHBUTTON : 0);
+        ms->buttons[i] = CreateWindowExW(0, L"BUTTON", ms->button_labels[i], style,
                                           left + i * (MSG_BTN_W + MSG_BTN_GAP), buttons_top,
                                           MSG_BTN_W, MSG_BTN_H, hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
     }
@@ -386,7 +380,7 @@ static int message_button_index_from_id(int id) {
 static void message_draw_button(MessageState *ms, const DRAWITEMSTRUCT *dis, bool hovered) {
     wchar_t text[32];
     HBRUSH brush = hovered ? ms->brush_bg_card_hov : ms->brush_bg_card;
-    HPEN pen = CreatePen(PS_SOLID, 1, ms->colors->border);
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? ms->colors->accent : ms->colors->border);
     HGDIOBJ old_brush = SelectObject(dis->hDC, brush);
     HGDIOBJ old_pen = SelectObject(dis->hDC, pen);
     RECT r = dis->rcItem;
@@ -584,6 +578,14 @@ static int run_message_window(HWND owner, const Palette *colors, const wchar_t *
 
     while (!ms.done && GetMessageW(&msg, NULL, 0, 0)) {
         if (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(600, BN_CLICKED), 0);
+                continue;
+            }
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(600 + button_count - 1, BN_CLICKED), 0);
+                continue;
+            }
             if (IsDialogMessageW(hwnd, &msg)) continue;
         }
         TranslateMessage(&msg);
@@ -838,4 +840,541 @@ int show_context_menu(HWND owner, const Palette *colors, int screen_x, int scree
         DispatchMessageW(&msg);
     }
     return ms.result;
+}
+
+enum {
+    FORM_W = 480,
+    FORM_LABEL_W = 100,
+    FORM_FIELD_H = 22,
+    FORM_ROW_GAP = 6,
+    FORM_PAD = 16,
+    FORM_SCRIPT_H = 110,
+    FORM_CHECK_H = 20,
+    FORM_CHECK_BOX = 14,
+    FORM_BTN_W = 90,
+    FORM_BTN_H = 26,
+    FORM_FIELD_COUNT = 6,
+    FORM_CHECK_COUNT = 3,
+    FORM_CATEGORY_INDEX = 5,
+};
+
+enum {
+    IDC_FORM_FIELD_BASE = 700,
+    IDC_FORM_SCRIPT = 710,
+    IDC_FORM_CHECK_BASE = 711,
+    IDC_FORM_SAVE = 720,
+    IDC_FORM_CANCEL = 721,
+};
+
+typedef struct {
+    const Palette *colors;
+    Entry *entry;
+    const wchar_t *field_labels[FORM_FIELD_COUNT];
+    HWND field_edits[FORM_FIELD_COUNT];
+    wchar_t field_values[FORM_FIELD_COUNT][512];
+    const wchar_t *const *category_names;
+    int category_count;
+    HWND script_edit;
+    wchar_t *script_value;
+    const wchar_t *check_labels[FORM_CHECK_COUNT];
+    HWND checks[FORM_CHECK_COUNT];
+    bool check_values[FORM_CHECK_COUNT];
+    HWND btn_save;
+    HWND btn_cancel;
+    bool save_hovered;
+    bool cancel_hovered;
+    HFONT font_label;
+    HFONT font_button;
+    HBRUSH brush_bg_dark;
+    HBRUSH brush_bg_card;
+    HBRUSH brush_bg_card_hov;
+    bool confirmed;
+    bool done;
+} EntryFormState;
+
+static void entry_form_create_fonts(EntryFormState *fs) {
+    fs->font_label = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  DEFAULT_PITCH, L"Segoe UI");
+    fs->font_button = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH, L"Segoe UI");
+}
+
+static void entry_form_create_brushes(EntryFormState *fs) {
+    fs->brush_bg_dark = CreateSolidBrush(fs->colors->bg_dark);
+    fs->brush_bg_card = CreateSolidBrush(fs->colors->bg_card);
+    fs->brush_bg_card_hov = CreateSolidBrush(fs->colors->bg_card_hov);
+}
+
+static void entry_form_destroy_gdi(EntryFormState *fs) {
+    if (fs->font_label) DeleteObject(fs->font_label);
+    if (fs->font_button) DeleteObject(fs->font_button);
+    if (fs->brush_bg_dark) DeleteObject(fs->brush_bg_dark);
+    if (fs->brush_bg_card) DeleteObject(fs->brush_bg_card);
+    if (fs->brush_bg_card_hov) DeleteObject(fs->brush_bg_card_hov);
+}
+
+static wchar_t *entry_form_join_script(const wchar_t *const *lines, int count) {
+    size_t total = 1;
+    wchar_t *joined;
+    wchar_t *dst;
+    int i;
+    for (i = 0; i < count; ++i) total += wcslen(lines[i]) + 2;
+    joined = (wchar_t *)calloc(total, sizeof(wchar_t));
+    if (!joined) return NULL;
+    dst = joined;
+    for (i = 0; i < count; ++i) {
+        size_t len = wcslen(lines[i]);
+        memcpy(dst, lines[i], len * sizeof(wchar_t));
+        dst += len;
+        if (i + 1 < count) {
+            *dst++ = L'\r';
+            *dst++ = L'\n';
+        }
+    }
+    *dst = L'\0';
+    return joined;
+}
+
+static int entry_form_content_height(void) {
+    int h = FORM_PAD;
+    h += FORM_FIELD_COUNT * (FORM_FIELD_H + FORM_ROW_GAP);
+    h += FORM_SCRIPT_H + FORM_ROW_GAP;
+    h += FORM_CHECK_COUNT * (FORM_CHECK_H + FORM_ROW_GAP);
+    h += FORM_BTN_H + FORM_PAD;
+    return h;
+}
+
+static WNDPROC g_script_edit_orig_proc;
+
+static LRESULT CALLBACK entry_form_script_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_GETDLGCODE) {
+        LRESULT code = CallWindowProcW(g_script_edit_orig_proc, hwnd, msg, wParam, lParam);
+        return code & ~(LRESULT)(DLGC_WANTTAB | DLGC_WANTALLKEYS);
+    }
+    return CallWindowProcW(g_script_edit_orig_proc, hwnd, msg, wParam, lParam);
+}
+
+static void entry_form_create_category_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
+    int i;
+    fs->field_edits[FORM_CATEGORY_INDEX] = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+                                                            CBS_DROPDOWN | CBS_AUTOHSCROLL,
+                                                            x, y, w, FORM_FIELD_H * 8,
+                                                            hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
+    SendMessageW(fs->field_edits[FORM_CATEGORY_INDEX], WM_SETFONT, (WPARAM)fs->font_label, TRUE);
+    for (i = 0; i < fs->category_count; ++i) {
+        ComboBox_AddString(fs->field_edits[FORM_CATEGORY_INDEX], fs->category_names[i]);
+    }
+    SetWindowTextW(fs->field_edits[FORM_CATEGORY_INDEX], fs->field_values[FORM_CATEGORY_INDEX]);
+}
+
+static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
+    int y = FORM_PAD;
+    int field_w = FORM_W - FORM_PAD - FORM_LABEL_W - FORM_PAD;
+    int i;
+
+    for (i = 0; i < FORM_FIELD_COUNT; ++i) {
+        int id = IDC_FORM_FIELD_BASE + i;
+        HWND label = CreateWindowExW(0, L"STATIC", fs->field_labels[i],
+                                      WS_CHILD | WS_VISIBLE,
+                                      FORM_PAD, y + 3, FORM_LABEL_W, FORM_FIELD_H, hwnd, NULL, NULL, NULL);
+        SendMessageW(label, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
+        if (i == FORM_CATEGORY_INDEX) {
+            entry_form_create_category_combo(hwnd, fs, id, FORM_PAD + FORM_LABEL_W, y, field_w);
+        } else {
+            fs->field_edits[i] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", fs->field_values[i],
+                                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                                  FORM_PAD + FORM_LABEL_W, y, field_w, FORM_FIELD_H,
+                                                  hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
+            SendMessageW(fs->field_edits[i], WM_SETFONT, (WPARAM)fs->font_label, TRUE);
+        }
+        y += FORM_FIELD_H + FORM_ROW_GAP;
+    }
+
+    fs->script_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", fs->script_value ? fs->script_value : L"",
+                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
+                                       ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                                       FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_SCRIPT_H,
+                                       hwnd, (HMENU)(INT_PTR)IDC_FORM_SCRIPT, NULL, NULL);
+    SendMessageW(fs->script_edit, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
+    g_script_edit_orig_proc = (WNDPROC)SetWindowLongPtrW(fs->script_edit, GWLP_WNDPROC,
+                                                          (LONG_PTR)entry_form_script_subclass_proc);
+    y += FORM_SCRIPT_H + FORM_ROW_GAP;
+
+    for (i = 0; i < FORM_CHECK_COUNT; ++i) {
+        int id = IDC_FORM_CHECK_BASE + i;
+        fs->checks[i] = CreateWindowExW(0, L"BUTTON", fs->check_labels[i],
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                         FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_CHECK_H,
+                                         hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
+        y += FORM_CHECK_H + FORM_ROW_GAP;
+    }
+
+    fs->btn_save = CreateWindowExW(0, L"BUTTON", L"Save",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_DEFPUSHBUTTON,
+                                    FORM_W - 2 * (FORM_BTN_W + 12), y, FORM_BTN_W, FORM_BTN_H,
+                                    hwnd, (HMENU)(INT_PTR)IDC_FORM_SAVE, NULL, NULL);
+    fs->btn_cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                      FORM_W - (FORM_BTN_W + 12), y, FORM_BTN_W, FORM_BTN_H,
+                                      hwnd, (HMENU)(INT_PTR)IDC_FORM_CANCEL, NULL, NULL);
+}
+
+static void entry_form_draw_button(EntryFormState *fs, const DRAWITEMSTRUCT *dis, bool hovered) {
+    wchar_t text[32];
+    HBRUSH brush = hovered ? fs->brush_bg_card_hov : fs->brush_bg_card;
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? fs->colors->accent : fs->colors->border);
+    HGDIOBJ old_brush = SelectObject(dis->hDC, brush);
+    HGDIOBJ old_pen = SelectObject(dis->hDC, pen);
+    RECT r = dis->rcItem;
+
+    Rectangle(dis->hDC, r.left, r.top, r.right, r.bottom);
+    SelectObject(dis->hDC, old_brush);
+    SelectObject(dis->hDC, old_pen);
+    DeleteObject(pen);
+
+    GetWindowTextW(dis->hwndItem, text, (int)ARRAYSIZE(text));
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, hovered ? fs->colors->text_prim : fs->colors->text_muted);
+    SelectObject(dis->hDC, fs->font_button);
+    DrawTextW(dis->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void entry_form_draw_checkbox(EntryFormState *fs, const DRAWITEMSTRUCT *dis, bool checked) {
+    wchar_t text[64];
+    RECT box = { dis->rcItem.left, dis->rcItem.top + (FORM_CHECK_H - FORM_CHECK_BOX) / 2,
+                 dis->rcItem.left + FORM_CHECK_BOX, dis->rcItem.top + (FORM_CHECK_H - FORM_CHECK_BOX) / 2 + FORM_CHECK_BOX };
+    RECT text_rect = dis->rcItem;
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? fs->colors->accent : fs->colors->border);
+    HGDIOBJ old_brush;
+    HGDIOBJ old_pen;
+
+    FillRect(dis->hDC, &dis->rcItem, fs->brush_bg_dark);
+
+    old_brush = SelectObject(dis->hDC, checked ? fs->brush_bg_card_hov : fs->brush_bg_card);
+    old_pen = SelectObject(dis->hDC, pen);
+
+    Rectangle(dis->hDC, box.left, box.top, box.right, box.bottom);
+    SelectObject(dis->hDC, old_brush);
+    SelectObject(dis->hDC, old_pen);
+    DeleteObject(pen);
+
+    if (checked) {
+        RECT mark = { box.left + 3, box.top + 3, box.right - 3, box.bottom - 3 };
+        HBRUSH mark_brush = CreateSolidBrush(fs->colors->accent);
+        FillRect(dis->hDC, &mark, mark_brush);
+        DeleteObject(mark_brush);
+    }
+
+    GetWindowTextW(dis->hwndItem, text, (int)ARRAYSIZE(text));
+    text_rect.left = box.right + 8;
+    SetBkMode(dis->hDC, TRANSPARENT);
+    SetTextColor(dis->hDC, fs->colors->text_prim);
+    SelectObject(dis->hDC, fs->font_label);
+    DrawTextW(dis->hDC, text, -1, &text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+static int entry_form_check_index_from_id(int id) {
+    return id - IDC_FORM_CHECK_BASE;
+}
+
+static LRESULT entry_form_handle_drawitem(EntryFormState *fs, LPARAM lParam) {
+    const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
+    int check_index = entry_form_check_index_from_id((int)dis->CtlID);
+
+    if (dis->CtlID == IDC_FORM_SAVE) {
+        entry_form_draw_button(fs, dis, fs->save_hovered);
+        return TRUE;
+    }
+    if (dis->CtlID == IDC_FORM_CANCEL) {
+        entry_form_draw_button(fs, dis, fs->cancel_hovered);
+        return TRUE;
+    }
+    if (check_index >= 0 && check_index < FORM_CHECK_COUNT) {
+        entry_form_draw_checkbox(fs, dis, fs->check_values[check_index]);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void entry_form_update_button_hover(HWND hwnd, EntryFormState *fs, int x, int y) {
+    POINT pt = { x, y };
+    RECT save_rect, cancel_rect;
+    bool over_save, over_cancel;
+    ClientToScreen(hwnd, &pt);
+    GetWindowRect(fs->btn_save, &save_rect);
+    GetWindowRect(fs->btn_cancel, &cancel_rect);
+
+    over_save = PtInRect(&save_rect, pt) != FALSE;
+    over_cancel = PtInRect(&cancel_rect, pt) != FALSE;
+    if (over_save != fs->save_hovered) {
+        fs->save_hovered = over_save;
+        InvalidateRect(fs->btn_save, NULL, FALSE);
+    }
+    if (over_cancel != fs->cancel_hovered) {
+        fs->cancel_hovered = over_cancel;
+        InvalidateRect(fs->btn_cancel, NULL, FALSE);
+    }
+}
+
+static void entry_form_collect_values(EntryFormState *fs) {
+    int i;
+    for (i = 0; i < FORM_FIELD_COUNT; ++i) {
+        GetWindowTextW(fs->field_edits[i], fs->field_values[i], (int)ARRAYSIZE(fs->field_values[i]));
+    }
+    {
+        int len = GetWindowTextLengthW(fs->script_edit);
+        free(fs->script_value);
+        fs->script_value = (wchar_t *)calloc((size_t)len + 1, sizeof(wchar_t));
+        if (fs->script_value) {
+            GetWindowTextW(fs->script_edit, fs->script_value, len + 1);
+        }
+    }
+}
+
+static LRESULT entry_form_handle_command(HWND hwnd, EntryFormState *fs, WPARAM wParam) {
+    int id = LOWORD(wParam);
+    int check_index = entry_form_check_index_from_id(id);
+
+    if (id == IDC_FORM_SAVE) {
+        entry_form_collect_values(fs);
+        fs->confirmed = true;
+        fs->done = true;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (id == IDC_FORM_CANCEL) {
+        fs->confirmed = false;
+        fs->done = true;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (check_index >= 0 && check_index < FORM_CHECK_COUNT && HIWORD(wParam) == BN_CLICKED) {
+        fs->check_values[check_index] = !fs->check_values[check_index];
+        InvalidateRect(fs->checks[check_index], NULL, FALSE);
+        return 0;
+    }
+    return 0;
+}
+
+static void entry_form_paint(HWND hwnd, EntryFormState *fs) {
+    PAINTSTRUCT ps_paint;
+    RECT client;
+    HDC hdc = BeginPaint(hwnd, &ps_paint);
+    GetClientRect(hwnd, &client);
+    FillRect(hdc, &client, fs->brush_bg_dark);
+    EndPaint(hwnd, &ps_paint);
+}
+
+static LRESULT CALLBACK entry_form_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    EntryFormState *fs = (EntryFormState *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    switch (msg) {
+        case WM_CREATE: {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
+            fs = (EntryFormState *)cs->lpCreateParams;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)fs);
+            entry_form_create_fonts(fs);
+            entry_form_create_brushes(fs);
+            entry_form_create_controls(hwnd, fs);
+        } return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            entry_form_paint(hwnd, fs);
+            return 0;
+        case WM_CTLCOLORSTATIC:
+            SetTextColor((HDC)wParam, fs->colors->text_prim);
+            SetBkMode((HDC)wParam, TRANSPARENT);
+            return (LRESULT)fs->brush_bg_dark;
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+            SetTextColor((HDC)wParam, fs->colors->text_prim);
+            SetBkColor((HDC)wParam, fs->colors->bg_card);
+            return (LRESULT)fs->brush_bg_card;
+        case WM_DRAWITEM:
+            return entry_form_handle_drawitem(fs, lParam);
+        case WM_MOUSEMOVE:
+            entry_form_update_button_hover(hwnd, fs, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+            return 0;
+        case WM_COMMAND:
+            return entry_form_handle_command(hwnd, fs, wParam);
+        case WM_CLOSE:
+            fs->confirmed = false;
+            fs->done = true;
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            entry_form_destroy_gdi(fs);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+static void entry_form_register_class(void) {
+    static bool registered = false;
+    WNDCLASSEXW wc;
+    if (registered) return;
+
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = entry_form_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.lpszClassName = L"LaunchBoxEntryForm";
+    RegisterClassExW(&wc);
+    registered = true;
+}
+
+static HWND entry_form_create_window(HWND owner, EntryFormState *fs) {
+    RECT owner_rect;
+    RECT window_rect = {0, 0, FORM_W, entry_form_content_height()};
+    int window_w, window_h;
+    int x, y;
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    const DWORD ex_style = WS_EX_DLGMODALFRAME;
+
+    AdjustWindowRectEx(&window_rect, style, FALSE, ex_style);
+    window_w = window_rect.right - window_rect.left;
+    window_h = window_rect.bottom - window_rect.top;
+
+    GetWindowRect(owner, &owner_rect);
+    x = owner_rect.left + ((owner_rect.right - owner_rect.left) - window_w) / 2;
+    y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - window_h) / 2;
+
+    return CreateWindowExW(ex_style, L"LaunchBoxEntryForm", L"Edit Command", style,
+                            x, y, window_w, window_h, owner, NULL, GetModuleHandleW(NULL), fs);
+}
+
+static bool entry_form_handle_enter_escape(HWND hwnd, EntryFormState *fs, const MSG *msg) {
+    if (msg->message != WM_KEYDOWN) return false;
+    if (msg->wParam == VK_ESCAPE) {
+        SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_FORM_CANCEL, BN_CLICKED), 0);
+        return true;
+    }
+    if (msg->wParam == VK_RETURN && msg->hwnd != fs->script_edit) {
+        SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_FORM_SAVE, BN_CLICKED), 0);
+        return true;
+    }
+    return false;
+}
+
+static void entry_form_run_modal_loop(HWND owner, HWND hwnd, EntryFormState *fs) {
+    MSG msg;
+    EnableWindow(owner, FALSE);
+    ShowWindow(hwnd, SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetFocus(fs->field_edits[0]);
+
+    while (!fs->done && GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) {
+            if (entry_form_handle_enter_escape(hwnd, fs, &msg)) continue;
+            if (IsDialogMessageW(hwnd, &msg)) continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(owner, TRUE);
+    SetActiveWindow(owner);
+}
+
+static void entry_form_split_script(EntryFormState *fs, Entry *entry) {
+    wchar_t **lines = NULL;
+    int count = 0;
+    wchar_t *cursor = fs->script_value;
+
+    while (cursor && *cursor) {
+        wchar_t *line_end = cursor;
+        wchar_t *next;
+        wchar_t **grown;
+        size_t line_len;
+        while (*line_end && *line_end != L'\r' && *line_end != L'\n') line_end++;
+        line_len = (size_t)(line_end - cursor);
+
+        grown = (wchar_t **)realloc(lines, (size_t)(count + 1) * sizeof(wchar_t *));
+        if (!grown) break;
+        lines = grown;
+        lines[count] = (wchar_t *)calloc(line_len + 1, sizeof(wchar_t));
+        if (lines[count]) {
+            memcpy(lines[count], cursor, line_len * sizeof(wchar_t));
+        }
+        count++;
+
+        next = line_end;
+        if (*next == L'\r') next++;
+        if (*next == L'\n') next++;
+        cursor = next;
+    }
+
+    entry->script_lines = lines;
+    entry->script_count = count;
+}
+
+static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
+    free(entry->title); entry->title = _wcsdup(fs->field_values[0]);
+    free(entry->description); entry->description = _wcsdup(fs->field_values[1]);
+    free(entry->command); entry->command = _wcsdup(fs->field_values[2]);
+    free(entry->arguments); entry->arguments = _wcsdup(fs->field_values[3]);
+    free(entry->working_directory); entry->working_directory = _wcsdup(fs->field_values[4]);
+    free(entry->category); entry->category = _wcsdup(fs->field_values[5]);
+    entry->run_hidden = fs->check_values[0];
+    entry->keep_open = fs->check_values[1];
+    entry->elevated = fs->check_values[2];
+
+    {
+        int i;
+        for (i = 0; i < entry->script_count; ++i) free(entry->script_lines[i]);
+        free(entry->script_lines);
+    }
+    entry_form_split_script(fs, entry);
+}
+
+bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
+                          const wchar_t *const *category_names, int category_count) {
+    EntryFormState fs;
+    HWND hwnd;
+
+    memset(&fs, 0, sizeof(fs));
+    fs.colors = colors;
+    fs.category_names = category_names;
+    fs.category_count = category_count;
+    fs.field_labels[0] = L"Title:";
+    fs.field_labels[1] = L"Description:";
+    fs.field_labels[2] = L"Command:";
+    fs.field_labels[3] = L"Arguments:";
+    fs.field_labels[4] = L"Working Dir:";
+    fs.field_labels[5] = L"Category:";
+    wcsncpy_s(fs.field_values[0], ARRAYSIZE(fs.field_values[0]), entry->title ? entry->title : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[1], ARRAYSIZE(fs.field_values[1]), entry->description ? entry->description : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[2], ARRAYSIZE(fs.field_values[2]), entry->command ? entry->command : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[3], ARRAYSIZE(fs.field_values[3]), entry->arguments ? entry->arguments : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[4], ARRAYSIZE(fs.field_values[4]), entry->working_directory ? entry->working_directory : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[5], ARRAYSIZE(fs.field_values[5]), entry->category ? entry->category : L"", _TRUNCATE);
+    fs.script_value = entry_form_join_script((const wchar_t *const *)entry->script_lines, entry->script_count);
+    fs.check_labels[0] = L"Run Hidden";
+    fs.check_labels[1] = L"Keep Window Open";
+    fs.check_labels[2] = L"Requires Admin";
+    fs.check_values[0] = entry->run_hidden;
+    fs.check_values[1] = entry->keep_open;
+    fs.check_values[2] = entry->elevated;
+
+    entry_form_register_class();
+    hwnd = entry_form_create_window(owner, &fs);
+    if (!hwnd) {
+        free(fs.script_value);
+        return false;
+    }
+
+    entry_form_run_modal_loop(owner, hwnd, &fs);
+
+    if (fs.confirmed) {
+        entry_form_apply_values(&fs, entry);
+    }
+    free(fs.script_value);
+    return fs.confirmed;
 }

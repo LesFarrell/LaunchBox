@@ -41,6 +41,7 @@ enum {
     MIN_ROWS_VISIBLE = 1,
     BTN_H = 22,
     BTN_NEW_CATEGORY_W = 118,
+    BTN_NEW_CARD_W = 98,
     BTN_COLLAPSE_ALL_W = 104,
     BTN_EDIT_W = 90,
     BTN_RELOAD_W = 110,
@@ -122,6 +123,7 @@ typedef struct {
     int context_menu_card;
     int context_menu_category;
     FooterButton btn_new_category;
+    FooterButton btn_new_card;
     FooterButton btn_collapse_all;
     FooterButton btn_edit;
     FooterButton btn_reload;
@@ -162,6 +164,8 @@ static void delete_entry_at(AppState *app, int index);
 static void prompt_new_category(AppState *app);
 static void delete_category(AppState *app, int category_index);
 static void rename_category(AppState *app, int category_index);
+static void new_card_in_category(AppState *app, int category_index);
+static void new_card_default(AppState *app);
 static void show_category_context_menu(AppState *app, HWND hwnd, int category_index, int x, int y);
 
 static wchar_t *wcsdup_local(const wchar_t *src) {
@@ -585,7 +589,7 @@ static void ensure_category_cards_visible(AppState *app, int category_index) {
 static void recalc_layout(AppState *app, int client_w, int client_h) {
     int i;
     int available_h;
-    int footer_buttons_w = BTN_NEW_CATEGORY_W + BTN_COLLAPSE_ALL_W + BTN_EDIT_W + BTN_RELOAD_W + 60;
+    int footer_buttons_w = BTN_NEW_CARD_W + BTN_NEW_CATEGORY_W + BTN_COLLAPSE_ALL_W + BTN_EDIT_W + BTN_RELOAD_W + 76;
     HDC hdc;
     int content_right;
     int needs_scrollbar;
@@ -712,6 +716,13 @@ static void recalc_layout(AppState *app, int client_w, int client_h) {
         int footer_y = app->form_h - app->footer_h;
         int button_top = footer_y + ((app->footer_h == FOOTER_H_TALL) ? 32 : 7);
         int button_left = app->form_w - footer_buttons_w;
+        app->btn_new_card.rect.left = button_left;
+        app->btn_new_card.rect.top = button_top;
+        app->btn_new_card.rect.right = app->btn_new_card.rect.left + BTN_NEW_CARD_W;
+        app->btn_new_card.rect.bottom = app->btn_new_card.rect.top + BTN_H;
+        app->btn_new_card.label = L"New Card";
+
+        button_left = app->btn_new_card.rect.right + 16;
         app->btn_new_category.rect.left = button_left;
         app->btn_new_category.rect.top = button_top;
         app->btn_new_category.rect.right = app->btn_new_category.rect.left + BTN_NEW_CATEGORY_W;
@@ -1353,6 +1364,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                        app->colors.text_muted, DT_LEFT | DT_SINGLELINE);
     }
 
+    draw_footer_button(memdc, app, &app->btn_new_card);
     draw_footer_button(memdc, app, &app->btn_new_category);
     draw_footer_button(memdc, app, &app->btn_collapse_all);
     draw_footer_button(memdc, app, &app->btn_edit);
@@ -1409,6 +1421,7 @@ static int hit_test_footer_button(const AppState *app, int x, int y) {
     if (point_in_rect_xy(app->btn_edit.rect, x, y)) return 2;
     if (point_in_rect_xy(app->btn_reload.rect, x, y)) return 3;
     if (point_in_rect_xy(app->btn_new_category.rect, x, y)) return 4;
+    if (point_in_rect_xy(app->btn_new_card.rect, x, y)) return 5;
     return 0;
 }
 
@@ -1441,6 +1454,10 @@ static void set_hover_state(AppState *app, int x, int y) {
         app->btn_new_category.hovered = (footer_hit == 4);
         changed = true;
     }
+    if (app->btn_new_card.hovered != (footer_hit == 5)) {
+        app->btn_new_card.hovered = (footer_hit == 5);
+        changed = true;
+    }
     if (changed) InvalidateRect(app->hwnd, NULL, FALSE);
 }
 
@@ -1449,6 +1466,7 @@ static void perform_footer_click(AppState *app, int which) {
     if (which == 2) open_config_in_notepad(app);
     if (which == 3) reload_self(app);
     if (which == 4) prompt_new_category(app);
+    if (which == 5) new_card_default(app);
 }
 
 static void collapse_all_categories(AppState *app) {
@@ -2675,6 +2693,91 @@ static void entry_list_remove_at(EntryList *list, int index) {
     list->count--;
 }
 
+static const wchar_t **collect_category_names(const AppState *app) {
+    const wchar_t **names = (const wchar_t **)calloc((size_t)app->category_count, sizeof(wchar_t *));
+    int i;
+    if (!names) return NULL;
+    for (i = 0; i < app->category_count; ++i) names[i] = app->categories[i].name;
+    return names;
+}
+
+static void edit_entry_at(AppState *app, int index) {
+    const wchar_t **category_names;
+    bool confirmed;
+    if (!app || index < 0 || index >= app->entries.count) return;
+
+    category_names = collect_category_names(app);
+    confirmed = prompt_entry_dialog(app->hwnd, &app->colors, &app->entries.items[index],
+                                     category_names, app->category_count);
+    free(category_names);
+    if (!confirmed) return;
+
+    if (!sync_categories(app)) {
+        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
+        return;
+    }
+    if (!save_entries_to_file(app->config_path, &app->entries)) {
+        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
+    }
+    recalc_layout(app, app->form_w, app->form_h);
+    InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
+static void new_card_with_category(AppState *app, const wchar_t *category_name) {
+    Entry entry;
+    const wchar_t **category_names;
+    bool confirmed;
+    if (!app) return;
+
+    memset(&entry, 0, sizeof(entry));
+    entry.category = wcsdup_local(category_name);
+    entry.title = wcsdup_local(L"");
+    entry.description = wcsdup_local(L"");
+    entry.command = wcsdup_local(L"");
+    entry.arguments = wcsdup_local(L"");
+    entry.working_directory = wcsdup_local(L"");
+    entry.keep_open = true;
+    if (!entry.category || !entry.title || !entry.description || !entry.command ||
+        !entry.arguments || !entry.working_directory) {
+        show_error_box(L"LaunchBox Error", L"Out of memory while creating command.");
+        free_entry(&entry);
+        return;
+    }
+
+    category_names = collect_category_names(app);
+    confirmed = prompt_entry_dialog(app->hwnd, &app->colors, &entry, category_names, app->category_count);
+    free(category_names);
+    if (!confirmed) {
+        free_entry(&entry);
+        return;
+    }
+
+    if (!entry_list_append(&app->entries, &entry)) {
+        free_entry(&entry);
+        show_error_box(L"LaunchBox Error", L"Out of memory while creating command.");
+        return;
+    }
+    if (!sync_categories(app)) {
+        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
+        return;
+    }
+    if (!save_entries_to_file(app->config_path, &app->entries)) {
+        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
+    }
+    recalc_layout(app, app->form_w, app->form_h);
+    ensure_category_cards_visible(app, find_category_index(app, entry.category));
+    InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
+static void new_card_in_category(AppState *app, int category_index) {
+    if (!app || category_index < 0 || category_index >= app->category_count) return;
+    new_card_with_category(app, app->categories[category_index].name);
+}
+
+static void new_card_default(AppState *app) {
+    new_card_with_category(app, L"General");
+}
+
 static void delete_entry_at(AppState *app, int index) {
     wchar_t message[MAX_PATH + 64];
     if (!app || index < 0 || index >= app->entries.count) return;
@@ -2702,11 +2805,13 @@ static void delete_entry_at(AppState *app, int index) {
 
 static void show_category_context_menu(AppState *app, HWND hwnd, int category_index, int x, int y) {
     POINT pt = { x, y };
-    const wchar_t *items[2];
+    const wchar_t *items[3];
     int item_count = 0;
-    int rename_slot, delete_slot;
+    int new_card_slot, rename_slot, delete_slot;
     int choice;
 
+    new_card_slot = item_count;
+    items[item_count++] = L"New Card";
     rename_slot = item_count;
     items[item_count++] = L"Rename";
     delete_slot = -1;
@@ -2717,7 +2822,9 @@ static void show_category_context_menu(AppState *app, HWND hwnd, int category_in
 
     ClientToScreen(hwnd, &pt);
     choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, item_count);
-    if (choice == rename_slot) {
+    if (choice == new_card_slot) {
+        new_card_in_category(app, category_index);
+    } else if (choice == rename_slot) {
         rename_category(app, category_index);
     } else if (choice == delete_slot) {
         delete_category(app, category_index);
@@ -2792,7 +2899,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int category = hit_test_category(app, x, y);
             if (card >= 0) {
                 POINT pt = { x, y };
-                const wchar_t *items[1] = { L"Delete" };
+                const wchar_t *items[2] = { L"Edit", L"Delete" };
                 int choice;
                 /* Store the target separately from hover_card: opening the
                    popup moves the cursor off the card and onto the menu,
@@ -2802,8 +2909,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 app->hover_card = card;
                 InvalidateRect(hwnd, NULL, FALSE);
                 ClientToScreen(hwnd, &pt);
-                choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, 1);
-                if (choice == 0) delete_entry_at(app, card);
+                choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, 2);
+                if (choice == 0) edit_entry_at(app, card);
+                else if (choice == 1) delete_entry_at(app, card);
             } else if (category >= 0) {
                 show_category_context_menu(app, hwnd, category, x, y);
             }
@@ -2836,6 +2944,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             app->btn_edit.pressed = hit_test_footer_button(app, x, y) == 2;
             app->btn_reload.pressed = hit_test_footer_button(app, x, y) == 3;
             app->btn_new_category.pressed = hit_test_footer_button(app, x, y) == 4;
+            app->btn_new_card.pressed = hit_test_footer_button(app, x, y) == 5;
             SetCapture(hwnd);
             InvalidateRect(hwnd, NULL, FALSE);
         } return 0;
@@ -2851,6 +2960,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             bool fire_edit = app->btn_edit.pressed && hit_button == 2;
             bool fire_reload = app->btn_reload.pressed && hit_button == 3;
             bool fire_new_category = app->btn_new_category.pressed && hit_button == 4;
+            bool fire_new_card = app->btn_new_card.pressed && hit_button == 5;
             bool was_dragging = app->scroll_dragging;
             bool was_category_dragging = app->category_dragging;
             bool was_card_dragging = app->card_dragging;
@@ -2864,6 +2974,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             app->btn_edit.pressed = false;
             app->btn_reload.pressed = false;
             app->btn_new_category.pressed = false;
+            app->btn_new_card.pressed = false;
             app->scroll_dragging = false;
             ReleaseCapture();
             InvalidateRect(hwnd, NULL, FALSE);
@@ -2902,6 +3013,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 perform_footer_click(app, 3);
             } else if (fire_new_category) {
                 perform_footer_click(app, 4);
+            } else if (fire_new_card) {
+                perform_footer_click(app, 5);
             }
         } return 0;
         case WM_DROPFILES:
