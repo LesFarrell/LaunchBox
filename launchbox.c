@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <windowsx.h>
 #include <shlwapi.h>
+#include <commdlg.h>
 #include "json.h"
 #include "palette.h"
 #include "dialogs.h"
@@ -21,10 +22,30 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 #define IDI_APP 101
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+#define WM_APP_LAUNCH_STARTED (WM_APP + 1)
+#define WM_APP_LAUNCH_ENDED   (WM_APP + 2)
+
+typedef struct {
+    wchar_t *title;
+    wchar_t *category;
+} RunNotify;
+
+typedef struct {
+    wchar_t title[256];
+    wchar_t category[128];
+} RunningMark;
+
+typedef struct {
+    wchar_t *key;
+    HICON icon;
+} IconCacheItem;
 
 enum {
     CARD_W = 280,
@@ -73,6 +94,8 @@ typedef struct {
     wchar_t *name;
     RECT rect;
     bool collapsed;
+    bool has_color;
+    COLORREF color;
 } CategoryVisual;
 
 typedef struct {
@@ -89,6 +112,7 @@ typedef struct {
     wchar_t config_path[MAX_PATH];
     wchar_t config_name[MAX_PATH];
     wchar_t state_path[MAX_PATH];
+    wchar_t scripts_dir[MAX_PATH];
     Palette colors;
     EntryList entries;
     CardVisual *cards;
@@ -114,14 +138,30 @@ typedef struct {
     int pressed_category;
     bool category_dragging;
     int category_drag_start_y;
+    int category_drag_grab_x;
+    int category_drag_grab_y;
     int pressed_card;
     int card_drag_start_x;
     int card_drag_start_y;
     bool card_dragging;
     int card_drag_target_category;
+    int card_drag_target_card;
+    bool card_drag_insert_after;
+    int card_drag_grab_x;
+    int card_drag_grab_y;
+    int last_mouse_x;
+    int last_mouse_y;
     int flash_card;
     int context_menu_card;
     int context_menu_category;
+    bool search_active;
+    wchar_t search_text[128];
+    int search_match_card;
+    RunningMark running[16];
+    int running_count;
+    IconCacheItem *icon_cache;
+    int icon_cache_count;
+    int icon_cache_capacity;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -159,13 +199,31 @@ static void load_persisted_category_states(AppState *app);
 static bool text_fits_rect(HDC hdc, const wchar_t *text, RECT rect, HFONT font, UINT format);
 static void trim_text_to_rect(HDC hdc, const wchar_t *src, wchar_t *dst, size_t dst_count, RECT rect, HFONT font, UINT format);
 static void handle_dropped_files(AppState *app, HDROP hdrop);
+static bool resolve_script_file_path(const AppState *app, const wchar_t *script_file, wchar_t *out, size_t out_count);
 static void move_entry_to_category(AppState *app, int entry_index, const wchar_t *category_name);
+static void reorder_entry_within_category(AppState *app, int dragged_index, int target_index, bool insert_after);
+static int find_nearest_card_in_category(const AppState *app, const wchar_t *category_name, int exclude_index,
+                                         int content_x, int content_y, bool *out_insert_after);
 static void delete_entry_at(AppState *app, int index);
+static void duplicate_entry_at(AppState *app, int index);
+static void set_category_color(AppState *app, int category_index);
+static void reset_category_color(AppState *app, int category_index);
+static void persist_category_color(const AppState *app, int category_index);
 static void prompt_new_category(AppState *app);
 static void delete_category(AppState *app, int category_index);
 static void rename_category(AppState *app, int category_index);
 static void new_card_in_category(AppState *app, int category_index);
 static void new_card_default(AppState *app);
+static void launch_card_at(AppState *app, HWND hwnd, int index);
+static bool entry_is_running(AppState *app, const Entry *entry);
+static void running_add(AppState *app, const wchar_t *title, const wchar_t *category);
+static void running_remove(AppState *app, const wchar_t *title, const wchar_t *category);
+static HICON get_entry_icon(AppState *app, const Entry *entry);
+static void free_icon_cache(AppState *app);
+static void scroll_card_into_view(AppState *app, int index);
+static void search_update_match(AppState *app);
+static void search_begin(AppState *app);
+static void search_end(AppState *app);
 static void show_category_context_menu(AppState *app, HWND hwnd, int category_index, int x, int y);
 
 static wchar_t *wcsdup_local(const wchar_t *src) {
@@ -183,12 +241,17 @@ static const wchar_t *entry_category_name(const Entry *entry) {
 
 static AppState *g_sort_app_ctx;
 
-static int compare_entry_index_by_title(const void *a, const void *b) {
+static int compare_entry_index_by_order(const void *a, const void *b) {
     int ia = *(const int *)a;
     int ib = *(const int *)b;
-    const wchar_t *ta = g_sort_app_ctx->entries.items[ia].title;
-    const wchar_t *tb = g_sort_app_ctx->entries.items[ib].title;
-    return _wcsicmp(ta ? ta : L"", tb ? tb : L"");
+    const Entry *ea = &g_sort_app_ctx->entries.items[ia];
+    const Entry *eb = &g_sort_app_ctx->entries.items[ib];
+    if (ea->sort_order != eb->sort_order) {
+        if (ea->sort_order < 0) return 1;
+        if (eb->sort_order < 0) return -1;
+        return (ea->sort_order < eb->sort_order) ? -1 : 1;
+    }
+    return _wcsicmp(ea->title ? ea->title : L"", eb->title ? eb->title : L"");
 }
 
 static int collect_category_entry_indices(AppState *app, const wchar_t *category_name, int *out_indices) {
@@ -199,7 +262,7 @@ static int collect_category_entry_indices(AppState *app, const wchar_t *category
         out_indices[count++] = j;
     }
     g_sort_app_ctx = app;
-    qsort(out_indices, (size_t)count, sizeof(int), compare_entry_index_by_title);
+    qsort(out_indices, (size_t)count, sizeof(int), compare_entry_index_by_order);
     return count;
 }
 
@@ -255,6 +318,8 @@ static int compute_cols_for_width(int count, int client_w) {
 static void build_command_text(const Entry *entry, wchar_t *dst, size_t dst_count) {
     if (entry->script_count > 0) {
         swprintf(dst, dst_count, L"[script]  %ls", entry->script_lines[0]);
+    } else if (entry->script_file && entry->script_file[0]) {
+        swprintf(dst, dst_count, L"[script]  %ls", entry->script_file);
     } else {
         swprintf(dst, dst_count, L"%ls%ls%ls", entry->command,
                  (entry->arguments && entry->arguments[0]) ? L" " : L"",
@@ -471,6 +536,8 @@ static bool sync_categories(AppState *app) {
             cat.name = wcsdup_local(name);
             if (!cat.name) goto fail;
             cat.collapsed = (old_index >= 0) ? app->categories[old_index].collapsed : false;
+            cat.has_color = (old_index >= 0) ? app->categories[old_index].has_color : false;
+            cat.color = (old_index >= 0) ? app->categories[old_index].color : 0;
             grown = (CategoryVisual *)realloc(new_categories, (size_t)(new_count + 1) * sizeof(CategoryVisual));
             if (!grown) {
                 free(cat.name);
@@ -583,6 +650,25 @@ static void ensure_category_cards_visible(AppState *app, int category_index) {
         int next_scroll = target_bottom - app->scroll_h + CATEGORY_GAP;
         if (target_top < next_scroll) next_scroll = target_top;
         set_scroll_y(app, next_scroll);
+    }
+}
+
+static void scroll_card_into_view(AppState *app, int index) {
+    RECT rect;
+    int visible_top;
+    int visible_bottom;
+
+    if (!app || index < 0 || index >= app->entries.count || !app->cards) return;
+    if (app->scroll_h <= 0 || IsRectEmpty(&app->cards[index].rect)) return;
+
+    rect = app->cards[index].rect;
+    visible_top = app->scroll_y;
+    visible_bottom = app->scroll_y + app->scroll_h;
+
+    if (rect.top < visible_top) {
+        set_scroll_y(app, rect.top - GRID_GAP);
+    } else if (rect.bottom > visible_bottom) {
+        set_scroll_y(app, rect.bottom - app->scroll_h + GRID_GAP);
     }
 }
 
@@ -815,49 +901,58 @@ static bool load_entries(AppState *app, const wchar_t *config_path) {
     return false;
 }
 
-static wchar_t *join_script_lines(const Entry *entry) {
+static bool write_script_lines_to_file(const wchar_t *path, wchar_t *const *lines, int count, DWORD attrs) {
+    static const unsigned char utf8_bom[3] = { 0xEF, 0xBB, 0xBF };
+    HANDLE file;
     int i;
-    size_t total = 1;
-    wchar_t *buf, *p;
-    for (i = 0; i < entry->script_count; ++i) {
-        total += wcslen(entry->script_lines[i]) + 2;
-    }
-    buf = (wchar_t *)calloc(total, sizeof(wchar_t));
-    if (!buf) return NULL;
-    p = buf;
-    for (i = 0; i < entry->script_count; ++i) {
-        size_t len = wcslen(entry->script_lines[i]);
-        memcpy(p, entry->script_lines[i], len * sizeof(wchar_t));
-        p += len;
-        if (i + 1 < entry->script_count) {
-            *p++ = L'\n';
+    DWORD written;
+
+    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, attrs, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    WriteFile(file, utf8_bom, sizeof(utf8_bom), &written, NULL);
+    for (i = 0; i < count; ++i) {
+        char *utf8_line;
+        int utf8_len;
+        const wchar_t *line = lines[i];
+        int wlen = (int)wcslen(line);
+        utf8_len = WideCharToMultiByte(CP_UTF8, 0, line, wlen, NULL, 0, NULL, NULL);
+        utf8_line = (char *)malloc((size_t)utf8_len + 2);
+        if (utf8_line) {
+            WideCharToMultiByte(CP_UTF8, 0, line, wlen, utf8_line, utf8_len, NULL, NULL);
+            utf8_line[utf8_len] = '\r';
+            utf8_line[utf8_len + 1] = '\n';
+            WriteFile(file, utf8_line, (DWORD)utf8_len + 2, &written, NULL);
+            free(utf8_line);
         }
     }
-    *p = L'\0';
-    return buf;
+    CloseHandle(file);
+    return true;
 }
 
-static const wchar_t b64_table[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+static wchar_t *write_script_temp_file(const Entry *entry) {
+    wchar_t temp_dir[MAX_PATH];
+    wchar_t temp_path[MAX_PATH];
+    if (!GetTempPathW(ARRAY_COUNT(temp_dir), temp_dir)) return NULL;
+    if (!GetTempFileNameW(temp_dir, L"lbx", 0, temp_path)) return NULL;
+    /* GetTempFileNameW already created an empty file at temp_path; replace it
+       with one that has a .ps1 extension so PowerShell recognizes the file type. */
+    DeleteFileW(temp_path);
+    wcscat_s(temp_path, ARRAY_COUNT(temp_path), L".ps1");
 
-static wchar_t *base64_encode_utf16le(const wchar_t *text) {
-    const unsigned char *bytes = (const unsigned char *)text;
-    size_t byte_len = wcslen(text) * sizeof(wchar_t);
-    size_t out_len = ((byte_len + 2) / 3) * 4;
-    wchar_t *out = (wchar_t *)calloc(out_len + 1, sizeof(wchar_t));
-    size_t i, j = 0;
-    if (!out) return NULL;
-    for (i = 0; i < byte_len; i += 3) {
-        unsigned a = bytes[i];
-        unsigned b = (i + 1 < byte_len) ? bytes[i + 1] : 0;
-        unsigned c = (i + 2 < byte_len) ? bytes[i + 2] : 0;
-        unsigned triple = (a << 16) | (b << 8) | c;
-        out[j++] = b64_table[(triple >> 18) & 0x3F];
-        out[j++] = b64_table[(triple >> 12) & 0x3F];
-        out[j++] = (i + 1 < byte_len) ? b64_table[(triple >> 6) & 0x3F] : L'=';
-        out[j++] = (i + 2 < byte_len) ? b64_table[triple & 0x3F] : L'=';
+    if (!write_script_lines_to_file(temp_path, entry->script_lines, entry->script_count, FILE_ATTRIBUTE_TEMPORARY)) {
+        return NULL;
     }
-    out[j] = L'\0';
-    return out;
+    return wcsdup_local(temp_path);
+}
+
+static wchar_t *build_powershell_arguments(const Entry *entry, const wchar_t *script_path) {
+    const wchar_t *no_exit = (!entry->run_hidden && entry->keep_open) ? L"-NoExit " : L"";
+    size_t need = wcslen(no_exit) + wcslen(L"-ExecutionPolicy Bypass -File \"") + wcslen(script_path) + 4;
+    wchar_t *args = (wchar_t *)calloc(need, sizeof(wchar_t));
+    if (!args) return NULL;
+    swprintf(args, need, L"%ls-ExecutionPolicy Bypass -File \"%ls\"", no_exit, script_path);
+    return args;
 }
 
 static wchar_t *build_command_line(const Entry *entry) {
@@ -871,15 +966,6 @@ static wchar_t *build_command_line(const Entry *entry) {
     if (!cmdline) return NULL;
     swprintf(cmdline, len, L"\"%ls\"%ls%ls", command, *args ? L" " : L"", args);
     return cmdline;
-}
-
-static wchar_t *build_powershell_arguments(const Entry *entry, const wchar_t *encoded) {
-    const wchar_t *no_exit = (!entry->run_hidden && entry->keep_open) ? L"-NoExit " : L"";
-    size_t need = wcslen(no_exit) + wcslen(L"-EncodedCommand ") + wcslen(encoded) + 2;
-    wchar_t *args = (wchar_t *)calloc(need, sizeof(wchar_t));
-    if (!args) return NULL;
-    swprintf(args, need, L"%ls-EncodedCommand %ls", no_exit, encoded);
-    return args;
 }
 
 static bool file_exists_dir(const wchar_t *path) {
@@ -916,13 +1002,14 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     wchar_t *cmdline = NULL;
-    wchar_t *script = NULL;
-    wchar_t *encoded = NULL;
+    wchar_t *script_path = NULL;
     wchar_t *ps_args = NULL;
     DWORD creation_flags = entry->run_hidden ? (CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
                                              : (CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
     BOOL ok = FALSE;
     bool launch_cancelled = false;
+    bool script_is_temp = false;
+    bool have_script = entry->script_count > 0 || (entry->script_file && entry->script_file[0]);
     const wchar_t *cwd = (entry->working_directory && entry->working_directory[0] && file_exists_dir(entry->working_directory))
         ? entry->working_directory
         : NULL;
@@ -931,21 +1018,42 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
 
-    if (entry->script_count > 0) {
-        script = join_script_lines(entry);
-        if (!script) goto cleanup;
-        encoded = base64_encode_utf16le(script);
-        if (!encoded) goto cleanup;
-        ps_args = build_powershell_arguments(entry, encoded);
+    {
+        RunNotify *notify = (RunNotify *)malloc(sizeof(RunNotify));
+        if (notify) {
+            notify->title = wcsdup_local(entry->title ? entry->title : L"");
+            notify->category = wcsdup_local(entry_category_name(entry));
+            if (notify->title && notify->category) {
+                PostMessageW(g_app.hwnd, WM_APP_LAUNCH_STARTED, 0, (LPARAM)notify);
+            } else {
+                free(notify->title);
+                free(notify->category);
+                free(notify);
+            }
+        }
+    }
+
+    if (have_script) {
+        if (entry->script_count > 0) {
+            script_path = write_script_temp_file(entry);
+            script_is_temp = true;
+        } else {
+            wchar_t full_path[MAX_PATH];
+            if (resolve_script_file_path(&g_app, entry->script_file, full_path, ARRAY_COUNT(full_path))) {
+                script_path = wcsdup_local(full_path);
+            }
+        }
+        if (!script_path) goto cleanup;
+        ps_args = build_powershell_arguments(entry, script_path);
         if (!ps_args) goto cleanup;
     }
 
     if (entry->elevated) {
-        const wchar_t *file = entry->script_count > 0 ? L"powershell.exe" : (entry->command ? entry->command : L"");
-        const wchar_t *params = entry->script_count > 0 ? ps_args : ((entry->arguments && entry->arguments[0]) ? entry->arguments : NULL);
+        const wchar_t *file = have_script ? L"powershell.exe" : (entry->command ? entry->command : L"");
+        const wchar_t *params = have_script ? ps_args : ((entry->arguments && entry->arguments[0]) ? entry->arguments : NULL);
         ok = shell_execute_entry(entry, file, params, cwd, &pi, &launch_cancelled);
     } else {
-        if (entry->script_count > 0) {
+        if (have_script) {
             size_t need = wcslen(L"powershell.exe ") + wcslen(ps_args) + 4;
             wchar_t *ps_cmdline = (wchar_t *)calloc(need, sizeof(wchar_t));
             if (!ps_cmdline) goto cleanup;
@@ -968,11 +1076,26 @@ cleanup:
     if (!ok && !launch_cancelled) {
         show_error_box(L"LaunchBox Error", L"Failed to launch command.");
     }
+    if (pi.hProcess) WaitForSingleObject(pi.hProcess, INFINITE);
+    if (script_path && script_is_temp) DeleteFileW(script_path);
     if (pi.hProcess) CloseHandle(pi.hProcess);
     if (pi.hThread) CloseHandle(pi.hThread);
+    {
+        RunNotify *notify = (RunNotify *)malloc(sizeof(RunNotify));
+        if (notify) {
+            notify->title = wcsdup_local(entry->title ? entry->title : L"");
+            notify->category = wcsdup_local(entry_category_name(entry));
+            if (notify->title && notify->category) {
+                PostMessageW(g_app.hwnd, WM_APP_LAUNCH_ENDED, 0, (LPARAM)notify);
+            } else {
+                free(notify->title);
+                free(notify->category);
+                free(notify);
+            }
+        }
+    }
     free(cmdline);
-    free(script);
-    free(encoded);
+    free(script_path);
     free(ps_args);
     free_launch_copy(entry);
     return 0;
@@ -989,6 +1112,7 @@ static void launch_entry_async(const Entry *entry) {
     copy->command = wcsdup_local(entry->command);
     copy->arguments = wcsdup_local(entry->arguments);
     copy->working_directory = wcsdup_local(entry->working_directory);
+    copy->script_file = wcsdup_local(entry->script_file);
     copy->script_count = entry->script_count;
     copy->run_hidden = entry->run_hidden;
     copy->keep_open = entry->keep_open;
@@ -1200,6 +1324,32 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         draw_text_line(memdc, status, r, app->font_small, app->colors.text_muted, DT_LEFT | DT_SINGLELINE);
     }
 
+    if (app->search_active) {
+        RECT box = {client.right - MARGIN - 220, 17, client.right - MARGIN, 43};
+        bool has_match = (app->search_match_card >= 0);
+        HBRUSH box_brush = CreateSolidBrush(app->colors.bg_card);
+        HPEN box_pen = CreatePen(PS_SOLID, 1, has_match || app->search_text[0] == L'\0' ? app->colors.accent : app->colors.border);
+        HGDIOBJ old_brush = SelectObject(memdc, box_brush);
+        HGDIOBJ old_pen = SelectObject(memdc, box_pen);
+        wchar_t label[160];
+        RECT text_rect = {box.left + 8, box.top, box.right - 8, box.bottom};
+
+        Rectangle(memdc, box.left, box.top, box.right, box.bottom);
+        SelectObject(memdc, old_brush);
+        SelectObject(memdc, old_pen);
+        DeleteObject(box_brush);
+        DeleteObject(box_pen);
+
+        if (app->search_text[0] == L'\0') {
+            swprintf(label, ARRAY_COUNT(label), L"Search\x2026 (Esc to cancel)");
+            draw_text_line(memdc, label, text_rect, app->font_small, app->colors.text_muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            swprintf(label, ARRAY_COUNT(label), L"%ls%ls", app->search_text, has_match ? L"" : L"  (no match)");
+            draw_text_line(memdc, label, text_rect, app->font_small,
+                           has_match ? app->colors.text_prim : app->colors.text_muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
     {
         HPEN pen = CreatePen(PS_SOLID, 1, app->colors.border);
         HGDIOBJ old_pen = SelectObject(memdc, pen);
@@ -1219,6 +1369,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         wchar_t label[256];
         bool is_hover = (app->hover_category == i);
         bool is_pressed = (app->pressed_category == i);
+        bool is_category_ghosted = (app->category_dragging && app->pressed_category == i);
         bool is_drop_target = (app->card_dragging && app->card_drag_target_category == i);
         HBRUSH cat_brush;
         HPEN cat_pen;
@@ -1228,8 +1379,12 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         OffsetRect(&category_rect, 0, HEADER_H - app->scroll_y);
         if (category_rect.bottom <= content_clip.top || category_rect.top >= content_clip.bottom) continue;
 
-        cat_brush = CreateSolidBrush(is_drop_target ? app->colors.bg_card_hov : ((is_hover || is_pressed) ? app->colors.bg_card_hov : app->colors.bg_dark));
-        cat_pen = CreatePen(PS_SOLID, is_drop_target ? 2 : 1, is_drop_target ? app->colors.accent : app->colors.border);
+        cat_brush = CreateSolidBrush(is_category_ghosted ? app->colors.bg_dark :
+                                     (is_drop_target ? app->colors.bg_card_hov :
+                                      ((is_hover || is_pressed) ? app->colors.bg_card_hov : app->colors.bg_dark)));
+        cat_pen = CreatePen(is_category_ghosted ? PS_DASH : PS_SOLID,
+                            is_drop_target ? 2 : 1,
+                            is_drop_target ? app->colors.accent : app->colors.border);
         old_brush = SelectObject(memdc, cat_brush);
         old_pen = SelectObject(memdc, cat_pen);
         Rectangle(memdc, category_rect.left, category_rect.top, category_rect.right, category_rect.bottom);
@@ -1241,7 +1396,8 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         swprintf(label, ARRAY_COUNT(label), L"%ls %ls", category->collapsed ? L"\x25B8" : L"\x25BE", category->name);
         draw_text_line(memdc, label,
                        (RECT){category_rect.left + 10, category_rect.top, category_rect.right - 10, category_rect.bottom},
-                       app->font_category, app->colors.text_prim, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                       app->font_category, is_category_ghosted ? app->colors.text_muted : app->colors.text_prim,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     RestoreDC(memdc, -1);
 
@@ -1263,9 +1419,14 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         int desc_h;
         int cmd_h;
         int title_right = card_rect.right - CARD_PAD;
+        int title_left = card_rect.left + CARD_PAD;
+        int entry_category_index = find_category_index(app, entry_category_name(entry));
+        HICON icon = get_entry_icon(app, entry);
         bool is_hover = (app->hover_card == i);
         bool is_flash = (app->flash_card == i);
         bool is_being_dragged = (app->card_dragging && app->pressed_card == i);
+        bool is_category_ghosted = (app->category_dragging && entry_category_index == app->pressed_category);
+        bool is_running = entry_is_running(app, entry);
         HBRUSH card_brush;
         RECT clip_rect;
 
@@ -1275,12 +1436,13 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         clip_rect = content_clip;
         IntersectClipRect(memdc, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom);
 
-        card_brush = CreateSolidBrush(is_flash ? app->colors.accent : (is_hover ? app->colors.bg_card_hov : app->colors.bg_card));
+        card_brush = CreateSolidBrush((is_being_dragged || is_category_ghosted) ? app->colors.bg_dark :
+                                      (is_flash ? app->colors.accent : (is_hover ? app->colors.bg_card_hov : app->colors.bg_card)));
         FillRect(memdc, &card_rect, card_brush);
         DeleteObject(card_brush);
 
-        if (is_being_dragged) {
-            HPEN drag_pen = CreatePen(PS_DASH, 1, app->colors.accent_hov);
+        if (is_being_dragged || is_category_ghosted) {
+            HPEN drag_pen = CreatePen(PS_DASH, 1, is_category_ghosted ? app->colors.border : app->colors.accent_hov);
             HBRUSH old_brush = (HBRUSH)SelectObject(memdc, GetStockObject(NULL_BRUSH));
             HPEN old_pen = (HPEN)SelectObject(memdc, drag_pen);
             Rectangle(memdc, card_rect.left, card_rect.top, card_rect.right, card_rect.bottom);
@@ -1289,12 +1451,44 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             DeleteObject(drag_pen);
         }
 
-        {
-            RECT accent = {card_rect.left, card_rect.top, card_rect.left + 3, card_rect.bottom};
-            FillRect(memdc, &accent, is_flash ? app->brush_bg_card_hov : app->brush_accent);
+        if (app->card_dragging && app->card_drag_target_card == i) {
+            RECT indicator = card_rect;
+            if (app->card_drag_insert_after) {
+                indicator.left = card_rect.right - 3;
+            } else {
+                indicator.right = card_rect.left + 3;
+            }
+            FillRect(memdc, &indicator, app->brush_accent);
         }
 
-        if (entry->elevated) {
+        if (app->search_active && app->search_match_card == i) {
+            HPEN match_pen = CreatePen(PS_SOLID, 2, app->colors.accent);
+            HBRUSH old_brush = (HBRUSH)SelectObject(memdc, GetStockObject(NULL_BRUSH));
+            HPEN old_pen = (HPEN)SelectObject(memdc, match_pen);
+            Rectangle(memdc, card_rect.left, card_rect.top, card_rect.right, card_rect.bottom);
+            SelectObject(memdc, old_brush);
+            SelectObject(memdc, old_pen);
+            DeleteObject(match_pen);
+        }
+
+        {
+            RECT accent = {card_rect.left, card_rect.top, card_rect.left + 3, card_rect.bottom};
+            if (is_category_ghosted) {
+                FillRect(memdc, &accent, app->brush_border);
+            } else if (is_flash) {
+                FillRect(memdc, &accent, app->brush_bg_card_hov);
+            } else {
+                if (entry_category_index >= 0 && app->categories[entry_category_index].has_color) {
+                    HBRUSH cat_brush = CreateSolidBrush(app->categories[entry_category_index].color);
+                    FillRect(memdc, &accent, cat_brush);
+                    DeleteObject(cat_brush);
+                } else {
+                    FillRect(memdc, &accent, app->brush_accent);
+                }
+            }
+        }
+
+        if (entry->elevated && !is_category_ghosted) {
             RECT badge_rect = {
                 card_rect.right - CARD_PAD - ADMIN_BADGE_W,
                 card_rect.top + CARD_PAD - 1,
@@ -1314,8 +1508,30 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             title_right = badge_rect.left - 8;
         }
 
-        draw_text_line(memdc, entry->title, (RECT){card_rect.left + CARD_PAD, card_rect.top + CARD_PAD, title_right, card_rect.top + CARD_PAD + title_h},
-                       app->font_card_title, app->colors.text_prim, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (icon && !is_category_ghosted) {
+            DrawIconEx(memdc, card_rect.left + CARD_PAD, card_rect.top + CARD_PAD, icon, 20, 20, 0, NULL, DI_NORMAL);
+            title_left = card_rect.left + CARD_PAD + 20 + 8;
+        }
+
+        if (is_running && !is_category_ghosted) {
+            RECT dot_rect = {
+                card_rect.right - CARD_PAD - 10,
+                card_rect.bottom - CARD_PAD - 10,
+                card_rect.right - CARD_PAD,
+                card_rect.bottom - CARD_PAD
+            };
+            HBRUSH dot_brush = CreateSolidBrush(RGB(0x4A, 0xDE, 0x80));
+            HGDIOBJ old_brush = SelectObject(memdc, dot_brush);
+            HGDIOBJ old_pen = SelectObject(memdc, GetStockObject(NULL_PEN));
+            Ellipse(memdc, dot_rect.left, dot_rect.top, dot_rect.right, dot_rect.bottom);
+            SelectObject(memdc, old_brush);
+            SelectObject(memdc, old_pen);
+            DeleteObject(dot_brush);
+        }
+
+        draw_text_line(memdc, entry->title, (RECT){title_left, card_rect.top + CARD_PAD, title_right, card_rect.top + CARD_PAD + title_h},
+                       app->font_card_title, is_category_ghosted ? app->colors.text_muted : app->colors.text_prim,
+                       DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         build_command_text(entry, cmd_text, ARRAY_COUNT(cmd_text));
         build_dir_text(entry, dir_text, ARRAY_COUNT(dir_text));
 
@@ -1343,17 +1559,18 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
 
         draw_text_block_clipped(memdc, entry->description,
                                 (RECT){card_rect.left + CARD_PAD, content_top, card_rect.right - CARD_PAD, content_top + desc_h},
-                                app->font_small, app->colors.text_muted,
+                                app->font_small, is_category_ghosted ? app->colors.border : app->colors.text_muted,
                                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         draw_text_block_clipped(memdc, cmd_text,
                                 (RECT){card_rect.left + CARD_PAD, content_top + desc_h + 8, card_rect.right - CARD_PAD, content_top + desc_h + 8 + cmd_h},
-                                app->font_mono, app->colors.text_mono,
+                                app->font_mono, is_category_ghosted ? app->colors.text_muted : app->colors.text_mono,
                                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         {
             wchar_t dir_line[540];
             swprintf(dir_line, ARRAY_COUNT(dir_line), L"\x25B6 %ls", dir_text);
             draw_text_line(memdc, dir_line, (RECT){card_rect.left + CARD_PAD, dir_top, card_rect.right - CARD_PAD, dir_top + dir_h},
-                           app->font_small, app->colors.text_muted, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                           app->font_small, is_category_ghosted ? app->colors.border : app->colors.text_muted,
+                           DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         SelectClipRgn(memdc, NULL);
     }
@@ -1380,6 +1597,166 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         }
         DeleteObject(track_brush);
         DeleteObject(thumb_brush);
+    }
+
+    if (app->category_dragging && app->pressed_category >= 0 && app->pressed_category < app->category_count) {
+        CategoryVisual *drag_category = &app->categories[app->pressed_category];
+        int card_count = 0;
+        int display_count;
+        int mini_cols;
+        int mini_rows;
+        int preview_w = min_i(640, max_i(280, content_right - MARGIN * 2));
+        int header_h = app->category_h;
+        int mini_h = 44;
+        int mini_gap = 6;
+        int preview_h;
+        int category_w = max_i(1, drag_category->rect.right - drag_category->rect.left);
+        int scaled_grab_x;
+        int gx;
+        int gy;
+        int j;
+        int displayed = 0;
+        HDC ghost_dc;
+        HBITMAP ghost_bmp;
+        HGDIOBJ old_ghost_bmp;
+        RECT local_rect;
+        HBRUSH preview_bg;
+        HBRUSH header_bg;
+        HBRUSH tile_bg;
+        HBRUSH category_accent;
+        HPEN preview_pen;
+        HGDIOBJ old_pen;
+        HGDIOBJ old_brush;
+        wchar_t category_label[320];
+        BLENDFUNCTION blend;
+
+        for (j = 0; j < app->entries.count; ++j) {
+            if (wcscmp(entry_category_name(&app->entries.items[j]), drag_category->name) == 0) card_count++;
+        }
+        display_count = drag_category->collapsed ? 0 : min_i(card_count, 6);
+        mini_cols = max_i(1, min_i(3, display_count));
+        mini_rows = display_count > 0 ? (display_count + mini_cols - 1) / mini_cols : 0;
+        preview_h = header_h + (mini_rows > 0 ? 10 + mini_rows * mini_h + (mini_rows - 1) * mini_gap : 0);
+        if (card_count > display_count && display_count > 0) preview_h += 24;
+
+        scaled_grab_x = app->category_drag_grab_x * preview_w / category_w;
+        gx = clamp_i(app->last_mouse_x - scaled_grab_x, MARGIN, max_i(MARGIN, client.right - preview_w - MARGIN));
+        gy = clamp_i(app->last_mouse_y - app->category_drag_grab_y, HEADER_H,
+                     max_i(HEADER_H, app->form_h - app->footer_h - preview_h));
+
+        ghost_dc = CreateCompatibleDC(memdc);
+        ghost_bmp = CreateCompatibleBitmap(memdc, preview_w, preview_h);
+        old_ghost_bmp = SelectObject(ghost_dc, ghost_bmp);
+        local_rect = (RECT){0, 0, preview_w, preview_h};
+        preview_bg = CreateSolidBrush(app->colors.bg_dark);
+        header_bg = CreateSolidBrush(app->colors.bg_card_hov);
+        tile_bg = CreateSolidBrush(app->colors.bg_card);
+        category_accent = CreateSolidBrush(drag_category->has_color ? drag_category->color : app->colors.accent);
+        preview_pen = CreatePen(PS_SOLID, 2, drag_category->has_color ? drag_category->color : app->colors.accent);
+
+        FillRect(ghost_dc, &local_rect, preview_bg);
+        FillRect(ghost_dc, &(RECT){0, 0, preview_w, header_h}, header_bg);
+        FillRect(ghost_dc, &(RECT){0, 0, 4, header_h}, category_accent);
+        old_pen = SelectObject(ghost_dc, preview_pen);
+        old_brush = SelectObject(ghost_dc, GetStockObject(NULL_BRUSH));
+        Rectangle(ghost_dc, 0, 0, preview_w, preview_h);
+        SelectObject(ghost_dc, old_brush);
+        SelectObject(ghost_dc, old_pen);
+
+        swprintf(category_label, ARRAY_COUNT(category_label), L"%ls  \x00B7  %d card%ls",
+                 drag_category->name, card_count, card_count == 1 ? L"" : L"s");
+        draw_text_line(ghost_dc, category_label, (RECT){14, 0, preview_w - 12, header_h},
+                       app->font_category, app->colors.text_prim,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        for (j = 0; j < app->entries.count && displayed < display_count; ++j) {
+            Entry *entry = &app->entries.items[j];
+            int col;
+            int row;
+            int tile_w;
+            RECT tile;
+            RECT accent;
+            if (wcscmp(entry_category_name(entry), drag_category->name) != 0) continue;
+            col = displayed % mini_cols;
+            row = displayed / mini_cols;
+            tile_w = (preview_w - 20 - (mini_cols - 1) * mini_gap) / mini_cols;
+            tile.left = 10 + col * (tile_w + mini_gap);
+            tile.top = header_h + 10 + row * (mini_h + mini_gap);
+            tile.right = tile.left + tile_w;
+            tile.bottom = tile.top + mini_h;
+            accent = (RECT){tile.left, tile.top, tile.left + 3, tile.bottom};
+            FillRect(ghost_dc, &tile, tile_bg);
+            FrameRect(ghost_dc, &tile, app->brush_border);
+            FillRect(ghost_dc, &accent, category_accent);
+            draw_text_line(ghost_dc, entry->title,
+                           (RECT){tile.left + 10, tile.top, tile.right - 8, tile.bottom},
+                           app->font_small, app->colors.text_prim,
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            displayed++;
+        }
+
+        if (card_count > display_count && display_count > 0) {
+            wchar_t more_label[64];
+            swprintf(more_label, ARRAY_COUNT(more_label), L"+%d more", card_count - display_count);
+            draw_text_line(ghost_dc, more_label,
+                           (RECT){10, preview_h - 22, preview_w - 10, preview_h - 3},
+                           app->font_small, app->colors.text_muted,
+                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        memset(&blend, 0, sizeof(blend));
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 210;
+        AlphaBlend(memdc, gx, gy, preview_w, preview_h, ghost_dc, 0, 0, preview_w, preview_h, blend);
+
+        SelectObject(ghost_dc, old_ghost_bmp);
+        DeleteObject(preview_pen);
+        DeleteObject(category_accent);
+        DeleteObject(tile_bg);
+        DeleteObject(header_bg);
+        DeleteObject(preview_bg);
+        DeleteObject(ghost_bmp);
+        DeleteDC(ghost_dc);
+    }
+
+    if (app->card_dragging && app->pressed_card >= 0) {
+        int idx = app->pressed_card;
+        Entry *drag_entry = &app->entries.items[idx];
+        int w = app->cards[idx].rect.right - app->cards[idx].rect.left;
+        int h = app->cards[idx].rect.bottom - app->cards[idx].rect.top;
+        int gx = app->last_mouse_x - app->card_drag_grab_x;
+        int gy = app->last_mouse_y - app->card_drag_grab_y;
+        HDC ghost_dc = CreateCompatibleDC(memdc);
+        HBITMAP ghost_bmp = CreateCompatibleBitmap(memdc, w, h);
+        HGDIOBJ old_ghost_bmp = SelectObject(ghost_dc, ghost_bmp);
+        RECT local_rect = {0, 0, w, h};
+        HPEN ghost_pen = CreatePen(PS_SOLID, 2, app->colors.accent);
+        HGDIOBJ old_pen = SelectObject(ghost_dc, ghost_pen);
+        HGDIOBJ old_brush = SelectObject(ghost_dc, GetStockObject(NULL_BRUSH));
+        HICON ghost_icon = get_entry_icon(app, drag_entry);
+        int text_left = 10;
+        BLENDFUNCTION blend;
+
+        FillRect(ghost_dc, &local_rect, app->brush_bg_card_hov);
+        Rectangle(ghost_dc, 0, 0, w, h);
+        SelectObject(ghost_dc, old_brush);
+        SelectObject(ghost_dc, old_pen);
+        DeleteObject(ghost_pen);
+
+        if (ghost_icon) {
+            DrawIconEx(ghost_dc, 10, 10, ghost_icon, 20, 20, 0, NULL, DI_NORMAL);
+            text_left = 10 + 20 + 8;
+        }
+        draw_text_line(ghost_dc, drag_entry->title, (RECT){text_left, 10, w - 10, 34},
+                       app->font_card_title, app->colors.text_prim, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        memset(&blend, 0, sizeof(blend));
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 200;
+        AlphaBlend(memdc, gx, gy, w, h, ghost_dc, 0, 0, w, h, blend);
+
+        SelectObject(ghost_dc, old_ghost_bmp);
+        DeleteObject(ghost_bmp);
+        DeleteDC(ghost_dc);
     }
 
     BitBlt(hdc, 0, 0, client.right, client.bottom, memdc, 0, 0, SRCCOPY);
@@ -1414,6 +1791,58 @@ static int hit_test_category(const AppState *app, int x, int y) {
         if (point_in_rect_xy(app->categories[i].rect, x, y)) return i;
     }
     return -1;
+}
+
+/* Like hit_test_category, but covers a category's whole body (its header plus
+   the card grid beneath it, down to the next category's header) rather than
+   just the header bar, so a card can be dropped anywhere within a category. */
+static int hit_test_category_zone(const AppState *app, int x, int y) {
+    int i;
+    (void)x;
+    if (y < HEADER_H || y >= HEADER_H + app->scroll_h) return -1;
+    y = y - HEADER_H + app->scroll_y;
+    for (i = 0; i < app->category_count; ++i) {
+        int top = app->categories[i].rect.top;
+        int bottom = (i + 1 < app->category_count) ? app->categories[i + 1].rect.top : app->grid_content_h;
+        if (y >= top && y < bottom) return i;
+    }
+    return -1;
+}
+
+/* Finds the card in the given category whose center is closest to the point
+   (in content-space, i.e. matching CardVisual.rect), and reports whether the
+   point sits past that card in reading order (so the drop should insert
+   after it) or before it. Used to make a dropped card land as close as
+   possible to where the mouse actually released, rather than snapping to
+   whichever single card the cursor happens to be directly over. */
+static int find_nearest_card_in_category(const AppState *app, const wchar_t *category_name, int exclude_index,
+                                         int content_x, int content_y, bool *out_insert_after) {
+    int i;
+    int best = -1;
+    long best_dist = -1;
+    for (i = 0; i < app->entries.count; ++i) {
+        RECT r;
+        int cx, cy, card_h;
+        long dx, dy, dist;
+        if (i == exclude_index) continue;
+        if (IsRectEmpty(&app->cards[i].rect)) continue;
+        if (wcscmp(entry_category_name(&app->entries.items[i]), category_name) != 0) continue;
+        r = app->cards[i].rect;
+        cx = (r.left + r.right) / 2;
+        cy = (r.top + r.bottom) / 2;
+        dx = content_x - cx;
+        dy = content_y - cy;
+        dist = dx * dx + dy * dy;
+        if (best < 0 || dist < best_dist) {
+            best = i;
+            best_dist = dist;
+            card_h = r.bottom - r.top;
+            if (out_insert_after) {
+                *out_insert_after = (labs(dy) > card_h / 2) ? (dy > 0) : (dx > 0);
+            }
+        }
+    }
+    return best;
 }
 
 static int hit_test_footer_button(const AppState *app, int x, int y) {
@@ -1550,6 +1979,115 @@ static bool has_entry_with_command(const AppState *app, const wchar_t *command) 
     return false;
 }
 
+static int running_find(const AppState *app, const wchar_t *title, const wchar_t *category) {
+    int i;
+    for (i = 0; i < app->running_count; ++i) {
+        if (_wcsicmp(app->running[i].title, title) == 0 && _wcsicmp(app->running[i].category, category) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void running_add(AppState *app, const wchar_t *title, const wchar_t *category) {
+    if (running_find(app, title, category) >= 0) return;
+    if (app->running_count >= (int)ARRAY_COUNT(app->running)) return;
+    wcscpy_s(app->running[app->running_count].title, ARRAY_COUNT(app->running[0].title), title);
+    wcscpy_s(app->running[app->running_count].category, ARRAY_COUNT(app->running[0].category), category);
+    app->running_count++;
+}
+
+static void running_remove(AppState *app, const wchar_t *title, const wchar_t *category) {
+    int i = running_find(app, title, category);
+    if (i < 0) return;
+    app->running[i] = app->running[app->running_count - 1];
+    app->running_count--;
+}
+
+static bool entry_is_running(AppState *app, const Entry *entry) {
+    return running_find(app, entry->title ? entry->title : L"", entry_category_name(entry)) >= 0;
+}
+
+static bool icon_cache_try_get(AppState *app, const wchar_t *key, HICON *out) {
+    int i;
+    for (i = 0; i < app->icon_cache_count; ++i) {
+        if (wcscmp(app->icon_cache[i].key, key) == 0) {
+            *out = app->icon_cache[i].icon;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void icon_cache_add(AppState *app, const wchar_t *key, HICON icon) {
+    wchar_t *key_copy;
+    if (app->icon_cache_count == app->icon_cache_capacity) {
+        int new_cap = app->icon_cache_capacity == 0 ? 16 : app->icon_cache_capacity * 2;
+        IconCacheItem *items = (IconCacheItem *)realloc(app->icon_cache, (size_t)new_cap * sizeof(IconCacheItem));
+        if (!items) return;
+        app->icon_cache = items;
+        app->icon_cache_capacity = new_cap;
+    }
+    key_copy = wcsdup_local(key);
+    if (!key_copy) {
+        if (icon) DestroyIcon(icon);
+        return;
+    }
+    app->icon_cache[app->icon_cache_count].key = key_copy;
+    app->icon_cache[app->icon_cache_count].icon = icon;
+    app->icon_cache_count++;
+}
+
+static void free_icon_cache(AppState *app) {
+    int i;
+    for (i = 0; i < app->icon_cache_count; ++i) {
+        if (app->icon_cache[i].icon) DestroyIcon(app->icon_cache[i].icon);
+        free(app->icon_cache[i].key);
+    }
+    free(app->icon_cache);
+    app->icon_cache = NULL;
+    app->icon_cache_count = 0;
+    app->icon_cache_capacity = 0;
+}
+
+static HICON get_entry_icon(AppState *app, const Entry *entry) {
+    wchar_t key[MAX_PATH + 16];
+    HICON cached;
+    HICON icon = NULL;
+    SHFILEINFOW info;
+    bool have_script = entry->script_count > 0 || (entry->script_file && entry->script_file[0]);
+
+    if (!have_script && entry->command && entry->command[0]) {
+        wcsncpy_s(key, ARRAY_COUNT(key), entry->command, _TRUNCATE);
+    } else if (have_script) {
+        wcscpy_s(key, ARRAY_COUNT(key), L"\x01SCRIPT");
+    } else {
+        wcscpy_s(key, ARRAY_COUNT(key), L"\x01NONE");
+    }
+    if (icon_cache_try_get(app, key, &cached)) return cached;
+
+    memset(&info, 0, sizeof(info));
+    if (!have_script && entry->command && entry->command[0]) {
+        wchar_t resolved[MAX_PATH];
+        const wchar_t *path = entry->command;
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES &&
+            SearchPathW(NULL, path, NULL, ARRAY_COUNT(resolved), resolved, NULL) > 0) {
+            path = resolved;
+        }
+        if (SHGetFileInfoW(path, 0, &info, sizeof(info), SHGFI_ICON | SHGFI_LARGEICON)) {
+            icon = info.hIcon;
+        }
+    } else {
+        const wchar_t *ext = have_script ? L"x.ps1" : L"x.exe";
+        if (SHGetFileInfoW(ext, FILE_ATTRIBUTE_NORMAL, &info, sizeof(info),
+                           SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES)) {
+            icon = info.hIcon;
+        }
+    }
+    icon_cache_add(app, key, icon);
+    return icon;
+}
+
 static void title_from_exe_path(const wchar_t *path, wchar_t *dst, size_t dst_count) {
     const wchar_t *base = wcsrchr(path, L'\\');
     const wchar_t *dot;
@@ -1675,7 +2213,8 @@ fail:
 /* ── Batch-to-PowerShell conversion ──────────────────────────────────────── */
 /*
  * Converts a bounded subset of batch syntax to equivalent PowerShell so a
- * dropped .bat becomes a self-contained "script" entry (like .ps1). This is
+ * dropped .bat becomes a "script" entry backed by a converted .ps1 file in
+ * the scripts folder (like a dropped .ps1). This is
  * a structural transpiler, not line-by-line substitution: labels are
  * classified as either subroutines (referenced via "call :X" — emitted as
  * PowerShell functions) or retry-loops (a label whose body ends in an
@@ -2373,26 +2912,85 @@ fail:
     return false;
 }
 
+static bool ensure_scripts_dir(const AppState *app) {
+    if (CreateDirectoryW(app->scripts_dir, NULL)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+/* entry->script_file always holds a filename relative to app->scripts_dir,
+   never a full path — that keeps the whole LaunchBox folder (exe + config +
+   scripts) relocatable: copy or move it anywhere (a different drive, a
+   different machine) and scripts_dir is recomputed from config_path at
+   startup, so references to it keep resolving correctly. */
+static bool resolve_script_file_path(const AppState *app, const wchar_t *script_file, wchar_t *out, size_t out_count) {
+    if (!script_file || !script_file[0]) return false;
+    swprintf(out, out_count, L"%ls\\%ls", app->scripts_dir, script_file);
+    return true;
+}
+
+/* Picks "<base_name>.ps1", or "<base_name> (2).ps1", " (3)", etc. if that
+   name is already taken in the scripts folder — two different dropped files
+   can share a filename, so collisions are resolved Explorer-style rather
+   than one silently overwriting the other. Returns just the filename (see
+   resolve_script_file_path above), not a full path. */
+static wchar_t *make_unique_script_filename(const AppState *app, const wchar_t *base_name) {
+    wchar_t name[MAX_PATH];
+    wchar_t full_path[MAX_PATH];
+    int suffix;
+    for (suffix = 0; suffix < 1000; ++suffix) {
+        if (suffix == 0) {
+            swprintf(name, ARRAY_COUNT(name), L"%ls.ps1", base_name);
+        } else {
+            swprintf(name, ARRAY_COUNT(name), L"%ls (%d).ps1", base_name, suffix + 1);
+        }
+        swprintf(full_path, ARRAY_COUNT(full_path), L"%ls\\%ls", app->scripts_dir, name);
+        if (GetFileAttributesW(full_path) == INVALID_FILE_ATTRIBUTES) {
+            return wcsdup_local(name);
+        }
+    }
+    return NULL;
+}
+
 static bool build_batch_script_entry(AppState *app, const wchar_t *path, Entry *out_entry) {
     wchar_t title[MAX_PATH];
     wchar_t **src_lines = NULL;
     int src_count = 0;
     wchar_t **ps_lines = NULL;
     int ps_count = 0;
+    wchar_t *filename;
+    wchar_t full_path[MAX_PATH];
+    int i;
 
     title_from_exe_path(path, title, ARRAY_COUNT(title));
     if (has_entry_with_title_in_category(app, title, L"General")) return false;
     if (!read_script_file_lines(path, &src_lines, &src_count)) return false;
 
     if (!convert_batch_to_powershell((const wchar_t **)src_lines, src_count, &ps_lines, &ps_count)) {
-        for (int i = 0; i < src_count; ++i) free(src_lines[i]);
+        for (i = 0; i < src_count; ++i) free(src_lines[i]);
         free(src_lines);
         return false;
     }
-    for (int i = 0; i < src_count; ++i) free(src_lines[i]);
+    for (i = 0; i < src_count; ++i) free(src_lines[i]);
     free(src_lines);
 
+    if (!ensure_scripts_dir(app)) {
+        for (i = 0; i < ps_count; ++i) free(ps_lines[i]);
+        free(ps_lines);
+        return false;
+    }
+    filename = make_unique_script_filename(app, title);
+    if (!filename || !resolve_script_file_path(app, filename, full_path, ARRAY_COUNT(full_path)) ||
+        !write_script_lines_to_file(full_path, ps_lines, ps_count, FILE_ATTRIBUTE_NORMAL)) {
+        free(filename);
+        for (i = 0; i < ps_count; ++i) free(ps_lines[i]);
+        free(ps_lines);
+        return false;
+    }
+    for (i = 0; i < ps_count; ++i) free(ps_lines[i]);
+    free(ps_lines);
+
     memset(out_entry, 0, sizeof(*out_entry));
+    out_entry->sort_order = -1;
     out_entry->category = wcsdup_local(L"General");
     out_entry->title = wcsdup_local(title);
     out_entry->description = wcsdup_local(L"Converted from batch file");
@@ -2400,8 +2998,7 @@ static bool build_batch_script_entry(AppState *app, const wchar_t *path, Entry *
     out_entry->arguments = wcsdup_local(L"");
     out_entry->working_directory = wcsdup_local(L"");
     out_entry->keep_open = true;
-    out_entry->script_lines = ps_lines;
-    out_entry->script_count = ps_count;
+    out_entry->script_file = filename;
     if (!out_entry->category || !out_entry->title || !out_entry->description || !out_entry->command ||
         !out_entry->arguments || !out_entry->working_directory) {
         free_entry(out_entry);
@@ -2416,6 +3013,7 @@ static bool build_exe_entry(AppState *app, const wchar_t *path, Entry *out_entry
     title_from_exe_path(path, title, ARRAY_COUNT(title));
 
     memset(out_entry, 0, sizeof(*out_entry));
+    out_entry->sort_order = -1;
     out_entry->category = wcsdup_local(L"General");
     out_entry->title = wcsdup_local(title);
     out_entry->description = wcsdup_local(L"");
@@ -2433,10 +3031,24 @@ static bool build_exe_entry(AppState *app, const wchar_t *path, Entry *out_entry
 
 static bool build_script_entry(AppState *app, const wchar_t *path, Entry *out_entry) {
     wchar_t title[MAX_PATH];
+    wchar_t *filename;
+    wchar_t full_path[MAX_PATH];
     title_from_exe_path(path, title, ARRAY_COUNT(title));
     if (has_entry_with_title_in_category(app, title, L"General")) return false;
 
+    if (!ensure_scripts_dir(app)) return false;
+    filename = make_unique_script_filename(app, title);
+    if (!filename || !resolve_script_file_path(app, filename, full_path, ARRAY_COUNT(full_path))) {
+        free(filename);
+        return false;
+    }
+    if (!CopyFileW(path, full_path, FALSE)) {
+        free(filename);
+        return false;
+    }
+
     memset(out_entry, 0, sizeof(*out_entry));
+    out_entry->sort_order = -1;
     out_entry->category = wcsdup_local(L"General");
     out_entry->title = wcsdup_local(title);
     out_entry->description = wcsdup_local(L"");
@@ -2444,12 +3056,9 @@ static bool build_script_entry(AppState *app, const wchar_t *path, Entry *out_en
     out_entry->arguments = wcsdup_local(L"");
     out_entry->working_directory = wcsdup_local(L"");
     out_entry->keep_open = true;
+    out_entry->script_file = filename;
     if (!out_entry->category || !out_entry->title || !out_entry->description || !out_entry->command ||
         !out_entry->arguments || !out_entry->working_directory) {
-        free_entry(out_entry);
-        return false;
-    }
-    if (!read_script_file_lines(path, &out_entry->script_lines, &out_entry->script_count)) {
         free_entry(out_entry);
         return false;
     }
@@ -2521,6 +3130,54 @@ static void move_entry_to_category(AppState *app, int entry_index, const wchar_t
     recalc_layout(app, app->form_w, app->form_h);
 }
 
+static void reorder_entry_within_category(AppState *app, int dragged_index, int target_index, bool insert_after) {
+    const wchar_t *category_name;
+    int *order;
+    int count;
+    int insert_pos = -1;
+    int next_order = 0;
+    int i;
+
+    if (!app || dragged_index < 0 || dragged_index >= app->entries.count) return;
+    if (target_index < 0 || target_index >= app->entries.count || target_index == dragged_index) return;
+    category_name = entry_category_name(&app->entries.items[dragged_index]);
+    if (wcscmp(entry_category_name(&app->entries.items[target_index]), category_name) != 0) return;
+
+    order = (int *)malloc((size_t)app->entries.count * sizeof(int));
+    if (!order) return;
+    count = collect_category_entry_indices(app, category_name, order);
+
+    {
+        int write = 0;
+        for (i = 0; i < count; ++i) {
+            if (order[i] == dragged_index) continue;
+            order[write++] = order[i];
+        }
+        count = write;
+    }
+    for (i = 0; i < count; ++i) {
+        if (order[i] == target_index) {
+            insert_pos = insert_after ? i + 1 : i;
+            break;
+        }
+    }
+    if (insert_pos < 0) insert_pos = count;
+    for (i = count; i > insert_pos; --i) order[i] = order[i - 1];
+    order[insert_pos] = dragged_index;
+    count++;
+
+    for (i = 0; i < count; ++i) {
+        app->entries.items[order[i]].sort_order = next_order;
+        next_order += 10;
+    }
+    free(order);
+
+    if (!save_entries_to_file(app->config_path, &app->entries)) {
+        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
+    }
+    recalc_layout(app, app->form_w, app->form_h);
+}
+
 static void trim_wstr_inplace(wchar_t *text) {
     wchar_t *start = text;
     size_t len;
@@ -2540,6 +3197,7 @@ static bool category_name_exists(const AppState *app, const wchar_t *name) {
 
 static bool build_new_category_entry(const wchar_t *category, Entry *out_entry) {
     memset(out_entry, 0, sizeof(*out_entry));
+    out_entry->sort_order = -1;
     out_entry->category = wcsdup_local(category);
     out_entry->title = wcsdup_local(L"New Command");
     out_entry->description = wcsdup_local(L"");
@@ -2659,8 +3317,12 @@ static void rename_category(AppState *app, int category_index) {
     wchar_t final_name[128];
     wchar_t *new_name;
     int collide_index;
+    bool had_color;
+    COLORREF saved_color;
     if (!app || category_index < 0 || category_index >= app->category_count) return;
     wcsncpy_s(old_name, ARRAY_COUNT(old_name), app->categories[category_index].name, _TRUNCATE);
+    had_color = app->categories[category_index].has_color;
+    saved_color = app->categories[category_index].color;
 
     new_name = prompt_text_dialog(app->hwnd, &app->colors, L"Rename Category", L"Category name:", old_name);
     if (!new_name) return;
@@ -2681,6 +3343,23 @@ static void rename_category(AppState *app, int category_index) {
         return;
     }
     if (!persist_category_change(app)) return;
+
+    /* sync_categories can't match the renamed category by its old name, so its
+       custom color (if any) would otherwise be silently dropped; carry it over
+       to the new name here, unless the rename merged into an existing category
+       that already has its own color. */
+    if (collide_index < 0 && had_color) {
+        int new_index = find_category_index(app, final_name);
+        if (new_index >= 0) {
+            app->categories[new_index].has_color = true;
+            app->categories[new_index].color = saved_color;
+            persist_category_color(app, new_index);
+        }
+    }
+    if (app->state_path[0]) {
+        WritePrivateProfileStringW(L"category_colors", old_name, NULL, app->state_path);
+    }
+
     ensure_category_cards_visible(app, find_category_index(app, final_name));
     InvalidateRect(app->hwnd, NULL, FALSE);
 }
@@ -2701,14 +3380,48 @@ static const wchar_t **collect_category_names(const AppState *app) {
     return names;
 }
 
+/* Wraps prompt_entry_dialog() so a file-based script entry (entry->script_file
+   set) is edited the same way an embedded one is: the file's content is
+   loaded into entry->script_lines just for the dialog, written back to the
+   file on Save, and entry->script_lines/script_count are reset to empty
+   afterward so the entry stays file-referencing rather than getting
+   re-embedded into launchbox.json. Entries without script_file pass straight
+   through to prompt_entry_dialog unchanged. */
+static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *const *category_names, int category_count) {
+    bool is_file_script = entry->script_file && entry->script_file[0];
+    wchar_t full_path[MAX_PATH];
+    bool confirmed;
+
+    if (is_file_script) {
+        if (!resolve_script_file_path(app, entry->script_file, full_path, ARRAY_COUNT(full_path)) ||
+            !read_script_file_lines(full_path, &entry->script_lines, &entry->script_count)) {
+            show_error_box(L"LaunchBox Error", L"Failed to read script file for editing.");
+            return false;
+        }
+    }
+
+    confirmed = prompt_entry_dialog(app->hwnd, &app->colors, entry, category_names, category_count);
+
+    if (is_file_script) {
+        int i;
+        if (confirmed && !write_script_lines_to_file(full_path, entry->script_lines, entry->script_count, FILE_ATTRIBUTE_NORMAL)) {
+            show_error_box(L"LaunchBox Error", L"Failed to save script file.");
+        }
+        for (i = 0; i < entry->script_count; ++i) free(entry->script_lines[i]);
+        free(entry->script_lines);
+        entry->script_lines = NULL;
+        entry->script_count = 0;
+    }
+    return confirmed;
+}
+
 static void edit_entry_at(AppState *app, int index) {
     const wchar_t **category_names;
     bool confirmed;
     if (!app || index < 0 || index >= app->entries.count) return;
 
     category_names = collect_category_names(app);
-    confirmed = prompt_entry_dialog(app->hwnd, &app->colors, &app->entries.items[index],
-                                     category_names, app->category_count);
+    confirmed = edit_entry_via_dialog(app, &app->entries.items[index], category_names, app->category_count);
     free(category_names);
     if (!confirmed) return;
 
@@ -2745,7 +3458,7 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
     }
 
     category_names = collect_category_names(app);
-    confirmed = prompt_entry_dialog(app->hwnd, &app->colors, &entry, category_names, app->category_count);
+    confirmed = edit_entry_via_dialog(app, &entry, category_names, app->category_count);
     free(category_names);
     if (!confirmed) {
         free_entry(&entry);
@@ -2803,17 +3516,83 @@ static void delete_entry_at(AppState *app, int index) {
     InvalidateRect(app->hwnd, NULL, FALSE);
 }
 
+static void duplicate_entry_at(AppState *app, int index) {
+    Entry copy;
+    const Entry *src;
+    wchar_t title_copy[300];
+    int i;
+
+    if (!app || index < 0 || index >= app->entries.count) return;
+    src = &app->entries.items[index];
+
+    memset(&copy, 0, sizeof(copy));
+    swprintf(title_copy, ARRAY_COUNT(title_copy), L"%ls (Copy)", src->title ? src->title : L"");
+    copy.category = wcsdup_local(entry_category_name(src));
+    copy.title = wcsdup_local(title_copy);
+    copy.description = wcsdup_local(src->description ? src->description : L"");
+    copy.command = wcsdup_local(src->command ? src->command : L"");
+    copy.arguments = wcsdup_local(src->arguments ? src->arguments : L"");
+    copy.working_directory = wcsdup_local(src->working_directory ? src->working_directory : L"");
+    copy.script_file = wcsdup_local(src->script_file ? src->script_file : L"");
+    copy.run_hidden = src->run_hidden;
+    copy.keep_open = src->keep_open;
+    copy.elevated = src->elevated;
+    copy.confirm_before_launch = src->confirm_before_launch;
+    copy.sort_order = -1;
+    copy.script_count = src->script_count;
+    if (src->script_count > 0) {
+        copy.script_lines = (wchar_t **)calloc((size_t)src->script_count, sizeof(wchar_t *));
+        if (!copy.script_lines) {
+            free_entry(&copy);
+            show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
+            return;
+        }
+        for (i = 0; i < src->script_count; ++i) {
+            copy.script_lines[i] = wcsdup_local(src->script_lines[i]);
+        }
+    }
+    if (!copy.category || !copy.title || !copy.description || !copy.command || !copy.arguments ||
+        !copy.working_directory || !copy.script_file) {
+        free_entry(&copy);
+        show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
+        return;
+    }
+
+    if (!entry_list_append(&app->entries, &copy)) {
+        free_entry(&copy);
+        show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
+        return;
+    }
+    if (!sync_categories(app)) {
+        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
+        return;
+    }
+    if (!save_entries_to_file(app->config_path, &app->entries)) {
+        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
+    }
+    recalc_layout(app, app->form_w, app->form_h);
+    ensure_category_cards_visible(app, find_category_index(app, copy.category));
+    InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
 static void show_category_context_menu(AppState *app, HWND hwnd, int category_index, int x, int y) {
     POINT pt = { x, y };
-    const wchar_t *items[3];
+    const wchar_t *items[5];
     int item_count = 0;
-    int new_card_slot, rename_slot, delete_slot;
+    int new_card_slot, rename_slot, color_slot, reset_color_slot, delete_slot;
     int choice;
 
     new_card_slot = item_count;
     items[item_count++] = L"New Card";
     rename_slot = item_count;
     items[item_count++] = L"Rename";
+    color_slot = item_count;
+    items[item_count++] = L"Color\x2026";
+    reset_color_slot = -1;
+    if (app->categories[category_index].has_color) {
+        reset_color_slot = item_count;
+        items[item_count++] = L"Reset Color";
+    }
     delete_slot = -1;
     if (_wcsicmp(app->categories[category_index].name, L"General") != 0) {
         delete_slot = item_count;
@@ -2826,9 +3605,67 @@ static void show_category_context_menu(AppState *app, HWND hwnd, int category_in
         new_card_in_category(app, category_index);
     } else if (choice == rename_slot) {
         rename_category(app, category_index);
+    } else if (choice == color_slot) {
+        set_category_color(app, category_index);
+    } else if (choice == reset_color_slot) {
+        reset_category_color(app, category_index);
     } else if (choice == delete_slot) {
         delete_category(app, category_index);
     }
+}
+
+static void launch_card_at(AppState *app, HWND hwnd, int index) {
+    Entry *entry;
+    if (!app || index < 0 || index >= app->entries.count) return;
+    entry = &app->entries.items[index];
+    if (entry->confirm_before_launch) {
+        wchar_t message[320];
+        swprintf(message, ARRAY_COUNT(message), L"Launch \"%ls\"?", entry->title ? entry->title : L"");
+        if (!show_confirm_dialog(hwnd, &app->colors, L"Confirm Launch", message)) {
+            return;
+        }
+    }
+    app->hover_card = index;
+    app->flash_card = index;
+    KillTimer(hwnd, 1);
+    SetTimer(hwnd, 1, CARD_FLASH_MS, NULL);
+    InvalidateRect(hwnd, NULL, FALSE);
+    launch_entry_async(entry);
+}
+
+static void search_update_match(AppState *app) {
+    int i;
+    int category_index;
+
+    app->search_match_card = -1;
+    if (app->search_text[0] == L'\0') return;
+
+    for (i = 0; i < app->entries.count; ++i) {
+        if (StrStrIW(app->entries.items[i].title, app->search_text) != NULL) {
+            app->search_match_card = i;
+            break;
+        }
+    }
+    if (app->search_match_card < 0) return;
+
+    category_index = find_category_index(app, entry_category_name(&app->entries.items[app->search_match_card]));
+    if (category_index >= 0 && app->categories[category_index].collapsed) {
+        app->categories[category_index].collapsed = false;
+        recalc_layout(app, app->form_w, app->form_h);
+    }
+    scroll_card_into_view(app, app->search_match_card);
+}
+
+static void search_begin(AppState *app) {
+    app->search_active = true;
+    app->search_text[0] = L'\0';
+    app->search_match_card = -1;
+}
+
+static void search_end(AppState *app) {
+    app->search_active = false;
+    app->search_text[0] = L'\0';
+    app->search_match_card = -1;
 }
 
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2843,6 +3680,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             tme.dwFlags = TME_LEAVE;
             tme.hwndTrack = hwnd;
             TrackMouseEvent(&tme);
+            app->last_mouse_x = GET_X_LPARAM(lParam);
+            app->last_mouse_y = GET_Y_LPARAM(lParam);
             if (app->scroll_dragging) {
                 int thumb_top = GET_Y_LPARAM(lParam) - app->scroll_drag_offset;
                 int next = scroll_y_from_thumb_top(app, thumb_top);
@@ -2862,8 +3701,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     int moved_to = maybe_drag_category(app, mouse_y);
                     if (moved_to >= 0) {
                         ensure_category_cards_visible(app, moved_to);
-                        InvalidateRect(hwnd, NULL, FALSE);
                     }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
                 }
             }
             if (!app->scroll_dragging && app->pressed_category < 0 && app->pressed_card >= 0) {
@@ -2875,11 +3715,19 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     app->card_dragging = true;
                 }
                 if (app->card_dragging) {
-                    int target = hit_test_category(app, x, y);
-                    if (target != app->card_drag_target_category) {
-                        app->card_drag_target_category = target;
-                        InvalidateRect(hwnd, NULL, FALSE);
+                    int target = hit_test_category_zone(app, x, y);
+                    int target_card = -1;
+                    bool insert_after = false;
+                    if (target >= 0) {
+                        int content_y = y - HEADER_H + app->scroll_y;
+                        target_card = find_nearest_card_in_category(app, app->categories[target].name,
+                                                                     app->pressed_card, x, content_y, &insert_after);
                     }
+                    app->card_drag_target_category = target;
+                    app->card_drag_target_card = target_card;
+                    app->card_drag_insert_after = insert_after;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
                 }
             }
             set_hover_state(app, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
@@ -2899,7 +3747,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int category = hit_test_category(app, x, y);
             if (card >= 0) {
                 POINT pt = { x, y };
-                const wchar_t *items[2] = { L"Edit", L"Delete" };
+                const wchar_t *items[3] = { L"Edit", L"Duplicate", L"Delete" };
                 int choice;
                 /* Store the target separately from hover_card: opening the
                    popup moves the cursor off the card and onto the menu,
@@ -2909,9 +3757,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 app->hover_card = card;
                 InvalidateRect(hwnd, NULL, FALSE);
                 ClientToScreen(hwnd, &pt);
-                choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, 2);
+                choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, 3);
                 if (choice == 0) edit_entry_at(app, card);
-                else if (choice == 1) delete_entry_at(app, card);
+                else if (choice == 1) duplicate_entry_at(app, card);
+                else if (choice == 2) delete_entry_at(app, card);
             } else if (category >= 0) {
                 show_category_context_menu(app, hwnd, category, x, y);
             }
@@ -2935,11 +3784,25 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             app->pressed_category = hit_test_category(app, x, y);
             app->category_dragging = false;
             app->category_drag_start_y = y;
+            if (app->pressed_category >= 0) {
+                RECT screen_rect = app->categories[app->pressed_category].rect;
+                OffsetRect(&screen_rect, 0, HEADER_H - app->scroll_y);
+                app->category_drag_grab_x = x - screen_rect.left;
+                app->category_drag_grab_y = y - screen_rect.top;
+            }
             app->pressed_card = hit_test_card(app, x, y);
             app->card_drag_start_x = x;
             app->card_drag_start_y = y;
             app->card_dragging = false;
             app->card_drag_target_category = -1;
+            app->card_drag_target_card = -1;
+            app->card_drag_insert_after = false;
+            if (app->pressed_card >= 0) {
+                RECT screen_rect = app->cards[app->pressed_card].rect;
+                OffsetRect(&screen_rect, 0, HEADER_H - app->scroll_y);
+                app->card_drag_grab_x = x - screen_rect.left;
+                app->card_drag_grab_y = y - screen_rect.top;
+            }
             app->btn_collapse_all.pressed = hit_test_footer_button(app, x, y) == 1;
             app->btn_edit.pressed = hit_test_footer_button(app, x, y) == 2;
             app->btn_reload.pressed = hit_test_footer_button(app, x, y) == 3;
@@ -2965,11 +3828,15 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             bool was_category_dragging = app->category_dragging;
             bool was_card_dragging = app->card_dragging;
             int card_drag_target_category = app->card_drag_target_category;
+            int card_drag_target_card = app->card_drag_target_card;
+            bool card_drag_insert_after = app->card_drag_insert_after;
             app->pressed_category = -1;
             app->category_dragging = false;
             app->pressed_card = -1;
             app->card_dragging = false;
             app->card_drag_target_category = -1;
+            app->card_drag_target_card = -1;
+            app->card_drag_insert_after = false;
             app->btn_collapse_all.pressed = false;
             app->btn_edit.pressed = false;
             app->btn_reload.pressed = false;
@@ -2980,7 +3847,18 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, NULL, FALSE);
             if (was_dragging) return 0;
             if (was_card_dragging) {
-                if (pressed_card >= 0 && card_drag_target_category >= 0) {
+                if (pressed_card >= 0 && card_drag_target_card >= 0) {
+                    wchar_t *target_category = wcsdup_local(entry_category_name(&app->entries.items[card_drag_target_card]));
+                    if (target_category) {
+                        if (wcscmp(entry_category_name(&app->entries.items[pressed_card]), target_category) != 0) {
+                            move_entry_to_category(app, pressed_card, target_category);
+                        }
+                        reorder_entry_within_category(app, pressed_card, card_drag_target_card, card_drag_insert_after);
+                        ensure_category_cards_visible(app, find_category_index(app, target_category));
+                        free(target_category);
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                } else if (pressed_card >= 0 && card_drag_target_category >= 0) {
                     move_entry_to_category(app, pressed_card, app->categories[card_drag_target_category].name);
                     ensure_category_cards_visible(app, find_category_index(app, entry_category_name(&app->entries.items[pressed_card])));
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -2998,13 +3876,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 save_window_size(app);
                 InvalidateRect(hwnd, NULL, FALSE);
             } else if (pressed_card >= 0 && pressed_card == hit_card) {
-                Entry *entry = &app->entries.items[pressed_card];
-                app->hover_card = pressed_card;
-                app->flash_card = pressed_card;
-                KillTimer(hwnd, 1);
-                SetTimer(hwnd, 1, CARD_FLASH_MS, NULL);
-                InvalidateRect(hwnd, NULL, FALSE);
-                launch_entry_async(entry);
+                launch_card_at(app, hwnd, pressed_card);
             } else if (fire_collapse_all) {
                 perform_footer_click(app, 1);
             } else if (fire_edit) {
@@ -3030,6 +3902,22 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
+        case WM_APP_LAUNCH_STARTED: {
+            RunNotify *notify = (RunNotify *)lParam;
+            running_add(app, notify->title, notify->category);
+            free(notify->title);
+            free(notify->category);
+            free(notify);
+            InvalidateRect(hwnd, NULL, FALSE);
+        } return 0;
+        case WM_APP_LAUNCH_ENDED: {
+            RunNotify *notify = (RunNotify *)lParam;
+            running_remove(app, notify->title, notify->category);
+            free(notify->title);
+            free(notify->category);
+            free(notify);
+            InvalidateRect(hwnd, NULL, FALSE);
+        } return 0;
         case WM_MOUSEWHEEL: {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             int next = app->scroll_y - (delta / WHEEL_DELTA) * 40;
@@ -3058,6 +3946,32 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             mmi->ptMinTrackSize.y = wh;
         } return 0;
         case WM_KEYDOWN:
+            if (app->search_active) {
+                if (wParam == VK_ESCAPE) {
+                    search_end(app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                if (wParam == VK_RETURN) {
+                    int match = app->search_match_card;
+                    search_end(app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    if (match >= 0) launch_card_at(app, hwnd, match);
+                    return 0;
+                }
+                if (wParam == VK_BACK) {
+                    size_t len = wcslen(app->search_text);
+                    if (len > 0) {
+                        app->search_text[len - 1] = L'\0';
+                        search_update_match(app);
+                    } else {
+                        search_end(app);
+                    }
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                return 0;
+            }
             if (wParam == VK_ESCAPE) {
                 DestroyWindow(hwnd);
                 return 0;
@@ -3066,7 +3980,40 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 delete_entry_at(app, app->hover_card);
                 return 0;
             }
+            if ((wParam == VK_RETURN || wParam == VK_SPACE) && app->hover_card >= 0) {
+                launch_card_at(app, hwnd, app->hover_card);
+                return 0;
+            }
+            if (wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                search_begin(app);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
+        case WM_CHAR:
+            if (wParam < 0x20) return 0;
+            if (!app->search_active) {
+                /* A leading space launches the hovered card (handled in
+                   WM_KEYDOWN) rather than starting a search; '/' opens an
+                   empty search box without being inserted into it. */
+                if (wParam == L' ') return 0;
+                if (wParam == L'/') {
+                    search_begin(app);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                    return 0;
+                }
+                search_begin(app);
+            }
+            {
+                size_t len = wcslen(app->search_text);
+                if (len + 1 < ARRAY_COUNT(app->search_text)) {
+                    app->search_text[len] = (wchar_t)wParam;
+                    app->search_text[len + 1] = L'\0';
+                    search_update_match(app);
+                }
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             RECT client;
@@ -3085,6 +4032,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 app->single_instance_mutex = NULL;
             }
             cleanup_fonts_brushes(app);
+            free_icon_cache(app);
             free(app->cards);
             free_categories(app);
             free_entries(&app->entries);
@@ -3108,6 +4056,13 @@ static void build_window_state_path(wchar_t *path, size_t count, const wchar_t *
     swprintf(path, count, L"%ls\\launchbox_window.ini", dir);
 }
 
+static void build_scripts_dir_path(wchar_t *path, size_t count, const wchar_t *config_path) {
+    wchar_t dir[MAX_PATH];
+    wcscpy_s(dir, ARRAY_COUNT(dir), config_path);
+    PathRemoveFileSpecW(dir);
+    swprintf(path, count, L"%ls\\scripts", dir);
+}
+
 static void load_persisted_window_size(AppState *app) {
     int saved_w;
     int saved_h;
@@ -3128,6 +4083,72 @@ static void load_persisted_category_states(AppState *app) {
                                                     app->state_path) != 0;
     }
     reorder_categories_from_ini(app);
+}
+
+static void load_persisted_category_colors(AppState *app) {
+    int i;
+    if (!app->state_path[0]) return;
+    for (i = 0; i < app->category_count; ++i) {
+        wchar_t hex[16];
+        CategoryVisual *category = &app->categories[i];
+        GetPrivateProfileStringW(L"category_colors", category->name, L"", hex, ARRAY_COUNT(hex), app->state_path);
+        if (hex[0]) {
+            unsigned long value = wcstoul(hex, NULL, 16);
+            category->color = RGB((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
+            category->has_color = true;
+        } else {
+            category->has_color = false;
+        }
+    }
+}
+
+static void persist_category_color(const AppState *app, int category_index) {
+    const CategoryVisual *category;
+    if (!app->state_path[0] || category_index < 0 || category_index >= app->category_count) return;
+    category = &app->categories[category_index];
+    if (category->has_color) {
+        wchar_t hex[16];
+        swprintf(hex, ARRAY_COUNT(hex), L"%02X%02X%02X",
+                 GetRValue(category->color), GetGValue(category->color), GetBValue(category->color));
+        WritePrivateProfileStringW(L"category_colors", category->name, hex, app->state_path);
+    } else {
+        WritePrivateProfileStringW(L"category_colors", category->name, NULL, app->state_path);
+    }
+}
+
+static bool pick_color(HWND owner, COLORREF initial, COLORREF *out) {
+    static COLORREF custom_colors[16];
+    CHOOSECOLORW cc;
+    memset(&cc, 0, sizeof(cc));
+    cc.lStructSize = sizeof(cc);
+    cc.hwndOwner = owner;
+    cc.rgbResult = initial;
+    cc.lpCustColors = custom_colors;
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (!ChooseColorW(&cc)) return false;
+    *out = cc.rgbResult;
+    return true;
+}
+
+static void set_category_color(AppState *app, int category_index) {
+    COLORREF chosen;
+    if (category_index < 0 || category_index >= app->category_count) return;
+    if (!pick_color(app->hwnd, app->categories[category_index].has_color ? app->categories[category_index].color : app->colors.accent,
+                    &chosen)) {
+        return;
+    }
+    app->categories[category_index].color = chosen;
+    app->categories[category_index].has_color = true;
+    persist_category_color(app, category_index);
+    InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
+static void reset_category_color(AppState *app, int category_index) {
+    if (category_index < 0 || category_index >= app->category_count) return;
+    app->categories[category_index].has_color = false;
+    app->categories[category_index].color = 0;
+    persist_category_color(app, category_index);
+    InvalidateRect(app->hwnd, NULL, FALSE);
 }
 
 static void save_window_size(const AppState *app) {
@@ -3174,6 +4195,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     g_app.flash_card = -1;
     g_app.context_menu_card = -1;
     g_app.context_menu_category = -1;
+    g_app.search_match_card = -1;
+    g_app.card_drag_target_category = -1;
+    g_app.card_drag_target_card = -1;
     init_palette(&g_app.colors);
 
     GetModuleFileNameW(NULL, g_app.exe_path, ARRAY_COUNT(g_app.exe_path));
@@ -3188,6 +4212,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
         build_default_config_path(g_app.config_path, ARRAY_COUNT(g_app.config_path), g_app.exe_path);
     }
     if (argv) LocalFree(argv);
+    build_scripts_dir_path(g_app.scripts_dir, ARRAY_COUNT(g_app.scripts_dir), g_app.config_path);
 
     if (GetFileAttributesW(g_app.config_path) == INVALID_FILE_ATTRIBUTES) {
         if (!create_default_config_file(g_app.config_path)) {
@@ -3208,6 +4233,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
                   HEADER_H + (4 * CARD_H_MIN + 3 * GRID_GAP + MARGIN * 2) + FOOTER_H + 8);
     load_persisted_window_size(&g_app);
     load_persisted_category_states(&g_app);
+    load_persisted_category_colors(&g_app);
     recalc_layout(&g_app, g_app.form_w, g_app.form_h);
 
     memset(&wc, 0, sizeof(wc));

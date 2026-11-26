@@ -13,9 +13,12 @@ typedef struct {
     wchar_t *working_directory;
     wchar_t **script_lines;
     int script_count;
+    wchar_t *script_file;
     bool run_hidden;
     bool keep_open;
     bool elevated;
+    bool confirm_before_launch;
+    int sort_order;
 } Entry;
 
 typedef struct {

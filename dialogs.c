@@ -781,12 +781,16 @@ static void menu_register_class(void) {
 }
 
 static void menu_clamp_position(int *x, int *y, int width, int height) {
-    int screen_w = GetSystemMetrics(SM_CXSCREEN);
-    int screen_h = GetSystemMetrics(SM_CYSCREEN);
-    if (*x + width > screen_w) *x = screen_w - width;
-    if (*y + height > screen_h) *y = screen_h - height;
-    if (*x < 0) *x = 0;
-    if (*y < 0) *y = 0;
+    POINT pt = { *x, *y };
+    HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(monitor, &mi);
+
+    if (*x + width > mi.rcWork.right) *x = mi.rcWork.right - width;
+    if (*y + height > mi.rcWork.bottom) *y = mi.rcWork.bottom - height;
+    if (*x < mi.rcWork.left) *x = mi.rcWork.left;
+    if (*y < mi.rcWork.top) *y = mi.rcWork.top;
 }
 
 int show_context_menu(HWND owner, const Palette *colors, int screen_x, int screen_y,
@@ -854,7 +858,7 @@ enum {
     FORM_BTN_W = 90,
     FORM_BTN_H = 26,
     FORM_FIELD_COUNT = 6,
-    FORM_CHECK_COUNT = 3,
+    FORM_CHECK_COUNT = 4,
     FORM_CATEGORY_INDEX = 5,
 };
 
@@ -1325,6 +1329,7 @@ static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
     entry->run_hidden = fs->check_values[0];
     entry->keep_open = fs->check_values[1];
     entry->elevated = fs->check_values[2];
+    entry->confirm_before_launch = fs->check_values[3];
 
     {
         int i;
@@ -1359,9 +1364,11 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     fs.check_labels[0] = L"Run Hidden";
     fs.check_labels[1] = L"Keep Window Open";
     fs.check_labels[2] = L"Requires Admin";
+    fs.check_labels[3] = L"Confirm Before Launch";
     fs.check_values[0] = entry->run_hidden;
     fs.check_values[1] = entry->keep_open;
     fs.check_values[2] = entry->elevated;
+    fs.check_values[3] = entry->confirm_before_launch;
 
     entry_form_register_class();
     hwnd = entry_form_create_window(owner, &fs);

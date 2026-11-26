@@ -48,6 +48,7 @@ void free_entry(Entry *entry) {
         free(entry->script_lines[i]);
     }
     free(entry->script_lines);
+    free(entry->script_file);
     memset(entry, 0, sizeof(*entry));
 }
 
@@ -331,9 +332,22 @@ static bool parse_bool_value(JsonParser *p, bool *out) {
     return false;
 }
 
+static bool parse_int_value(JsonParser *p, int *out) {
+    char *end;
+    long value;
+    skip_ws(p);
+    if (*p->cur != '-' && (*p->cur < '0' || *p->cur > '9')) return false;
+    value = strtol(p->cur, &end, 10);
+    if (end == p->cur) return false;
+    p->cur = end;
+    *out = (int)value;
+    return true;
+}
+
 static bool parse_entry_object(JsonParser *p, Entry *entry) {
     memset(entry, 0, sizeof(*entry));
     entry->keep_open = true;
+    entry->sort_order = -1;
     if (!consume_char(p, '{')) return false;
     skip_ws(p);
     if (consume_char(p, '}')) return true;
@@ -369,6 +383,9 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
             ok = entry->working_directory != NULL;
         } else if (strcmp(key, "script") == 0) {
             ok = parse_string_array(p, &entry->script_lines, &entry->script_count);
+        } else if (strcmp(key, "scriptFile") == 0) {
+            entry->script_file = parse_json_string_w(p);
+            ok = entry->script_file != NULL;
         } else if (strcmp(key, "runHidden") == 0) {
             ok = parse_bool_value(p, &entry->run_hidden);
         } else if (strcmp(key, "keepOpen") == 0) {
@@ -376,6 +393,10 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
         } else if (strcmp(key, "admin") == 0 || strcmp(key, "elevated") == 0 ||
                    strcmp(key, "requiresAdmin") == 0) {
             ok = parse_bool_value(p, &entry->elevated);
+        } else if (strcmp(key, "sortOrder") == 0) {
+            ok = parse_int_value(p, &entry->sort_order);
+        } else if (strcmp(key, "confirmBeforeLaunch") == 0) {
+            ok = parse_bool_value(p, &entry->confirm_before_launch);
         } else {
             ok = skip_json_value(p);
         }
@@ -391,7 +412,9 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
     if (!entry->command) entry->command = wcsdup_local(L"");
     if (!entry->arguments) entry->arguments = wcsdup_local(L"");
     if (!entry->working_directory) entry->working_directory = wcsdup_local(L"");
-    return entry->category && entry->title && entry->description && entry->command && entry->arguments && entry->working_directory;
+    if (!entry->script_file) entry->script_file = wcsdup_local(L"");
+    return entry->category && entry->title && entry->description && entry->command && entry->arguments &&
+           entry->working_directory && entry->script_file;
 }
 
 static bool parse_entries_json(const char *json, EntryList *list) {
@@ -530,12 +553,15 @@ bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) 
     for (i = 0; ok && i < entries->count; ++i) {
         const Entry *entry = &entries->items[i];
         int j;
+        char sort_order_text[32];
         ok = ok && buf_append_str(&buf, &len, &cap, "  {\r\n    \"title\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->title);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"description\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->description);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"category\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->category);
+        sprintf(sort_order_text, ",\r\n    \"sortOrder\": %d", entry->sort_order);
+        ok = ok && buf_append_str(&buf, &len, &cap, sort_order_text);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"command\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->command);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"arguments\": ");
@@ -545,11 +571,14 @@ bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) 
             if (j > 0) ok = ok && buf_append_str(&buf, &len, &cap, ", ");
             ok = ok && buf_append_json_string(&buf, &len, &cap, entry->script_lines[j]);
         }
-        ok = ok && buf_append_str(&buf, &len, &cap, "],\r\n    \"workingDirectory\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, "],\r\n    \"scriptFile\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->script_file);
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"workingDirectory\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->working_directory);
         ok = ok && buf_append_str(&buf, &len, &cap, entry->run_hidden ? ",\r\n    \"runHidden\": true" : ",\r\n    \"runHidden\": false");
         ok = ok && buf_append_str(&buf, &len, &cap, entry->keep_open ? ",\r\n    \"keepOpen\": true" : ",\r\n    \"keepOpen\": false");
-        ok = ok && buf_append_str(&buf, &len, &cap, entry->elevated ? ",\r\n    \"requiresAdmin\": true\r\n  }" : ",\r\n    \"requiresAdmin\": false\r\n  }");
+        ok = ok && buf_append_str(&buf, &len, &cap, entry->elevated ? ",\r\n    \"requiresAdmin\": true" : ",\r\n    \"requiresAdmin\": false");
+        ok = ok && buf_append_str(&buf, &len, &cap, entry->confirm_before_launch ? ",\r\n    \"confirmBeforeLaunch\": true\r\n  }" : ",\r\n    \"confirmBeforeLaunch\": false\r\n  }");
         ok = ok && buf_append_str(&buf, &len, &cap, (i + 1 < entries->count) ? ",\r\n" : "\r\n");
     }
     ok = ok && buf_append_str(&buf, &len, &cap, "]\r\n");
