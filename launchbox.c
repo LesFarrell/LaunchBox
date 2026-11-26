@@ -8,6 +8,7 @@
 #include "json.h"
 #include "palette.h"
 #include "dialogs.h"
+#include "feed_parser.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -306,61 +307,6 @@ static void free_rss_state(RssState *rss) {
     memset(rss, 0, sizeof(*rss));
 }
 
-static wchar_t *decode_xml_text(const wchar_t *src, size_t len) {
-    wchar_t *out;
-    size_t i = 0;
-    size_t written = 0;
-    while (len > 0 && iswspace(*src)) {
-        src++;
-        len--;
-    }
-    while (len > 0 && iswspace(src[len - 1])) len--;
-    if (len >= 12 && wcsncmp(src, L"<![CDATA[", 9) == 0 &&
-        wcsncmp(src + len - 3, L"]]>", 3) == 0) {
-        src += 9;
-        len -= 12;
-    }
-    out = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
-    if (!out) return NULL;
-    while (i < len) {
-        if (src[i] == L'&') {
-            const wchar_t *replacement = NULL;
-            size_t consumed = 0;
-            if (i + 5 <= len && wcsncmp(src + i, L"&amp;", 5) == 0) { replacement = L"&"; consumed = 5; }
-            else if (i + 6 <= len && wcsncmp(src + i, L"&quot;", 6) == 0) { replacement = L"\""; consumed = 6; }
-            else if (i + 6 <= len && wcsncmp(src + i, L"&apos;", 6) == 0) { replacement = L"'"; consumed = 6; }
-            else if (i + 4 <= len && wcsncmp(src + i, L"&lt;", 4) == 0) { replacement = L"<"; consumed = 4; }
-            else if (i + 4 <= len && wcsncmp(src + i, L"&gt;", 4) == 0) { replacement = L">"; consumed = 4; }
-            if (replacement) {
-                out[written++] = replacement[0];
-                i += consumed;
-                continue;
-            }
-        }
-        out[written++] = src[i++];
-    }
-    out[written] = L'\0';
-    return out;
-}
-
-static wchar_t *extract_xml_tag(const wchar_t *block, const wchar_t *limit, const wchar_t *tag) {
-    wchar_t open_tag[32];
-    wchar_t close_tag[32];
-    const wchar_t *open;
-    const wchar_t *value;
-    const wchar_t *close;
-    swprintf(open_tag, ARRAY_COUNT(open_tag), L"<%ls", tag);
-    swprintf(close_tag, ARRAY_COUNT(close_tag), L"</%ls>", tag);
-    open = wcsstr(block, open_tag);
-    if (!open || open >= limit) return NULL;
-    value = wcschr(open, L'>');
-    if (!value || value >= limit) return NULL;
-    value++;
-    close = wcsstr(value, close_tag);
-    if (!close || close > limit) return NULL;
-    return decode_xml_text(value, (size_t)(close - value));
-}
-
 static wchar_t *download_rss_xml(const wchar_t *url, wchar_t *error, size_t error_count) {
     URL_COMPONENTSW parts;
     wchar_t host[256] = L"";
@@ -415,17 +361,8 @@ static wchar_t *download_rss_xml(const wchar_t *url, wchar_t *error, size_t erro
         length += read;
     }
     if (!bytes || length == 0) goto failed;
-    bytes[length] = '\0';
-    {
-        const char *utf8 = bytes;
-        int needed;
-        if (length >= 3 && (unsigned char)bytes[0] == 0xEF &&
-            (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF) utf8 += 3;
-        needed = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
-        if (needed <= 0) goto failed;
-        xml = (wchar_t *)calloc((size_t)needed, sizeof(wchar_t));
-        if (!xml || !MultiByteToWideChar(CP_UTF8, 0, utf8, -1, xml, needed)) goto failed;
-    }
+    xml = decode_feed_document((const unsigned char *)bytes, length);
+    if (!xml) goto failed;
     free(bytes);
     WinHttpCloseHandle(request);
     WinHttpCloseHandle(connection);
@@ -442,37 +379,6 @@ failed:
     return NULL;
 }
 
-static void parse_rss_items(const wchar_t *xml, RssFetchResult *result) {
-    const wchar_t *cursor = xml;
-    while (result->count < RSS_MAX_ITEMS) {
-        const wchar_t *item = wcsstr(cursor, L"<item");
-        const wchar_t *body;
-        const wchar_t *end;
-        wchar_t *title;
-        wchar_t *link;
-        if (!item) break;
-        body = wcschr(item, L'>');
-        if (!body) break;
-        body++;
-        end = wcsstr(body, L"</item>");
-        if (!end) break;
-        title = extract_xml_tag(body, end, L"title");
-        link = extract_xml_tag(body, end, L"link");
-        if (title && title[0] && link && link[0]) {
-            result->titles[result->count] = title;
-            result->links[result->count] = link;
-            result->count++;
-        } else {
-            free(title);
-            free(link);
-        }
-        cursor = end + 7;
-    }
-    if (result->count == 0 && !result->error[0]) {
-        wcscpy_s(result->error, ARRAY_COUNT(result->error), L"No news articles were found");
-    }
-}
-
 static DWORD WINAPI rss_fetch_thread_proc(LPVOID parameter) {
     RssFetchRequest *request = (RssFetchRequest *)parameter;
     RssFetchResult *result = (RssFetchResult *)calloc(1, sizeof(RssFetchResult));
@@ -481,7 +387,12 @@ static DWORD WINAPI rss_fetch_thread_proc(LPVOID parameter) {
         result->url = request->url;
         request->url = NULL;
         xml = download_rss_xml(result->url, result->error, ARRAY_COUNT(result->error));
-        if (xml) parse_rss_items(xml, result);
+        if (xml) {
+            result->count = parse_feed_items(xml, result->titles, result->links, RSS_MAX_ITEMS);
+            if (result->count == 0 && !result->error[0]) {
+                wcscpy_s(result->error, ARRAY_COUNT(result->error), L"No news articles were found");
+            }
+        }
         free(xml);
         if (!PostMessageW(request->hwnd, WM_APP_RSS_UPDATED, 0, (LPARAM)result)) {
             free_rss_result(result);
@@ -1735,6 +1646,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         int cmd_need;
         int desc_h;
         int cmd_h;
+        int desc_cmd_gap;
         int title_right = card_rect.right - CARD_PAD;
         int title_left = card_rect.left + CARD_PAD;
         const wchar_t *description_text = entry->description;
@@ -1855,8 +1767,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         if (is_rss) {
             if (rss && rss->count > 0 && rss->current >= 0 && rss->current < rss->count) {
                 description_text = rss->titles[rss->current];
-                swprintf(cmd_text, ARRAY_COUNT(cmd_text), L"Article %d of %d",
-                         rss->current + 1, rss->count);
+                cmd_text[0] = L'\0';
             } else {
                 description_text = (rss && rss->status[0]) ? rss->status : L"Loading news feed...";
                 wcscpy_s(cmd_text, ARRAY_COUNT(cmd_text), L"RSS news feed");
@@ -1873,12 +1784,15 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         available_mid_h = max_i(desc_line_h + cmd_line_h + 8, dir_top - content_top - 8);
         desc_need = measure_text_height(memdc, description_text, app->font_small,
                                         app->card_w - CARD_PAD * 2, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
-        cmd_need = measure_text_height(memdc, cmd_text, app->font_mono,
-                                       app->card_w - CARD_PAD * 2, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        cmd_need = cmd_text[0]
+            ? measure_text_height(memdc, cmd_text, app->font_mono,
+                                  app->card_w - CARD_PAD * 2, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX)
+            : 0;
         desc_h = clamp_i(desc_need, desc_line_h, desc_line_h * 3);
-        cmd_h = clamp_i(cmd_need, cmd_line_h, cmd_line_h * 4);
-        if (desc_h + cmd_h + 8 > available_mid_h) {
-            int overflow = desc_h + cmd_h + 8 - available_mid_h;
+        cmd_h = cmd_text[0] ? clamp_i(cmd_need, cmd_line_h, cmd_line_h * 4) : 0;
+        desc_cmd_gap = cmd_h > 0 ? 8 : 0;
+        if (desc_h + cmd_h + desc_cmd_gap > available_mid_h) {
+            int overflow = desc_h + cmd_h + desc_cmd_gap - available_mid_h;
             int desc_slack = desc_h - desc_line_h;
             int reduce_desc = min_i(overflow, max_i(0, desc_slack));
             desc_h -= reduce_desc;
@@ -1892,12 +1806,16 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
 
         draw_text_block_clipped(memdc, description_text,
                                 (RECT){card_rect.left + CARD_PAD, content_top, card_rect.right - CARD_PAD, content_top + desc_h},
-                                app->font_small, is_category_ghosted ? app->colors.border : app->colors.text_muted,
+                                app->font_small, is_category_ghosted ? app->colors.border :
+                                                 (is_rss ? app->colors.text_prim : app->colors.text_muted),
                                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
-        draw_text_block_clipped(memdc, cmd_text,
-                                (RECT){card_rect.left + CARD_PAD, content_top + desc_h + 8, card_rect.right - CARD_PAD, content_top + desc_h + 8 + cmd_h},
-                                app->font_mono, is_category_ghosted ? app->colors.text_muted : app->colors.text_mono,
-                                DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        if (cmd_h > 0) {
+            draw_text_block_clipped(memdc, cmd_text,
+                                    (RECT){card_rect.left + CARD_PAD, content_top + desc_h + desc_cmd_gap,
+                                           card_rect.right - CARD_PAD, content_top + desc_h + desc_cmd_gap + cmd_h},
+                                    app->font_mono, is_category_ghosted ? app->colors.text_muted : app->colors.text_mono,
+                                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        }
         {
             wchar_t dir_line[540];
             swprintf(dir_line, ARRAY_COUNT(dir_line), L"\x25B6 %ls", dir_text);

@@ -22,9 +22,18 @@ if errorlevel 1 (
 rc.exe /nologo /fo launchbox_res.res launchbox.rc
 if errorlevel 1 exit /b %errorlevel%
 
-cl.exe /nologo /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c json.c dialogs.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
+if /i "%~1"=="test" (
+    cl.exe /nologo /W4 /WX /MT /utf-8 feed_parser_tests.c feed_parser.c /Fe:feed_parser_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    feed_parser_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q feed_parser_tests.exe feed_parser_tests.obj feed_parser.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+)
+
+cl.exe /nologo /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
 set "BUILD_ERROR=!errorlevel!"
-del /q launchbox.obj json.obj dialogs.obj launchbox_res.res >nul 2>&1
+del /q launchbox.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
 if not "!BUILD_ERROR!"=="0" exit /b !BUILD_ERROR!
 
 echo Built launchbox.exe
