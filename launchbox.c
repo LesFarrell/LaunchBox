@@ -3668,21 +3668,35 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *co
 
 static void edit_entry_at(AppState *app, int index) {
     const wchar_t **category_names;
+    wchar_t *previous_rss_url;
     bool confirmed;
     if (!app || index < 0 || index >= app->entries.count) return;
 
+    previous_rss_url = wcsdup_local(app->entries.items[index].rss_url);
     category_names = collect_category_names(app);
     confirmed = edit_entry_via_dialog(app, &app->entries.items[index], category_names, app->category_count);
     free(category_names);
-    if (!confirmed) return;
+    if (!confirmed) {
+        free(previous_rss_url);
+        return;
+    }
 
     if (!sync_categories(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to update categories.");
+        free(previous_rss_url);
         return;
     }
     if (!save_entries_to_file(app->config_path, &app->entries)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
+    if ((!previous_rss_url && app->entries.items[index].rss_url) ||
+        (previous_rss_url && !app->entries.items[index].rss_url) ||
+        (previous_rss_url && app->entries.items[index].rss_url &&
+         wcscmp(previous_rss_url, app->entries.items[index].rss_url) != 0)) {
+        initialize_rss_states(app);
+        start_all_rss_fetches(app);
+    }
+    free(previous_rss_url);
     recalc_layout(app, app->form_w, app->form_h);
     InvalidateRect(app->hwnd, NULL, FALSE);
 }
@@ -3727,6 +3741,10 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
     }
     if (!save_entries_to_file(app->config_path, &app->entries)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
+    }
+    if (entry.rss_url && entry.rss_url[0]) {
+        initialize_rss_states(app);
+        start_all_rss_fetches(app);
     }
     recalc_layout(app, app->form_w, app->form_h);
     ensure_category_cards_visible(app, find_category_index(app, entry.category));

@@ -857,9 +857,10 @@ enum {
     FORM_CHECK_BOX = 14,
     FORM_BTN_W = 90,
     FORM_BTN_H = 26,
-    FORM_FIELD_COUNT = 6,
+    FORM_FIELD_COUNT = 7,
     FORM_CHECK_COUNT = 4,
-    FORM_CATEGORY_INDEX = 5,
+    FORM_RSS_URL_INDEX = 5,
+    FORM_CATEGORY_INDEX = 6,
 };
 
 enum {
@@ -1325,7 +1326,8 @@ static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
     free(entry->command); entry->command = _wcsdup(fs->field_values[2]);
     free(entry->arguments); entry->arguments = _wcsdup(fs->field_values[3]);
     free(entry->working_directory); entry->working_directory = _wcsdup(fs->field_values[4]);
-    free(entry->category); entry->category = _wcsdup(fs->field_values[5]);
+    free(entry->rss_url); entry->rss_url = _wcsdup(fs->field_values[FORM_RSS_URL_INDEX]);
+    free(entry->category); entry->category = _wcsdup(fs->field_values[FORM_CATEGORY_INDEX]);
     entry->run_hidden = fs->check_values[0];
     entry->keep_open = fs->check_values[1];
     entry->elevated = fs->check_values[2];
@@ -1353,13 +1355,17 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     fs.field_labels[2] = L"Command:";
     fs.field_labels[3] = L"Arguments:";
     fs.field_labels[4] = L"Working Dir:";
-    fs.field_labels[5] = L"Category:";
+    fs.field_labels[FORM_RSS_URL_INDEX] = L"RSS Feed URL:";
+    fs.field_labels[FORM_CATEGORY_INDEX] = L"Category:";
     wcsncpy_s(fs.field_values[0], ARRAYSIZE(fs.field_values[0]), entry->title ? entry->title : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[1], ARRAYSIZE(fs.field_values[1]), entry->description ? entry->description : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[2], ARRAYSIZE(fs.field_values[2]), entry->command ? entry->command : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[3], ARRAYSIZE(fs.field_values[3]), entry->arguments ? entry->arguments : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[4], ARRAYSIZE(fs.field_values[4]), entry->working_directory ? entry->working_directory : L"", _TRUNCATE);
-    wcsncpy_s(fs.field_values[5], ARRAYSIZE(fs.field_values[5]), entry->category ? entry->category : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_RSS_URL_INDEX], ARRAYSIZE(fs.field_values[FORM_RSS_URL_INDEX]),
+              entry->rss_url ? entry->rss_url : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_CATEGORY_INDEX], ARRAYSIZE(fs.field_values[FORM_CATEGORY_INDEX]),
+              entry->category ? entry->category : L"", _TRUNCATE);
     fs.script_value = entry_form_join_script((const wchar_t *const *)entry->script_lines, entry->script_count);
     fs.check_labels[0] = L"Run Hidden";
     fs.check_labels[1] = L"Keep Window Open";
