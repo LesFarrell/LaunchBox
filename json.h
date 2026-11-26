@@ -14,6 +14,7 @@ typedef struct {
     wchar_t **script_lines;
     int script_count;
     wchar_t *script_file;
+    wchar_t *rss_url;
     bool run_hidden;
     bool keep_open;
     bool elevated;

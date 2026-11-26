@@ -4,6 +4,7 @@
 #include <windowsx.h>
 #include <shlwapi.h>
 #include <commdlg.h>
+#include <winhttp.h>
 #include "json.h"
 #include "palette.h"
 #include "dialogs.h"
@@ -24,6 +25,7 @@
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 #define IDI_APP 101
 
@@ -31,6 +33,13 @@
 
 #define WM_APP_LAUNCH_STARTED (WM_APP + 1)
 #define WM_APP_LAUNCH_ENDED   (WM_APP + 2)
+#define WM_APP_RSS_UPDATED    (WM_APP + 3)
+
+#define RSS_MAX_ITEMS 20
+#define RSS_MAX_FEEDS 8
+#define RSS_CYCLE_TIMER_ID 2
+#define RSS_CYCLE_MS 30000
+#define RSS_REFRESH_CYCLES 120
 
 typedef struct {
     wchar_t *title;
@@ -46,6 +55,30 @@ typedef struct {
     wchar_t *key;
     HICON icon;
 } IconCacheItem;
+
+typedef struct {
+    wchar_t *url;
+    wchar_t *titles[RSS_MAX_ITEMS];
+    wchar_t *links[RSS_MAX_ITEMS];
+    int count;
+    int current;
+    int cycles_since_refresh;
+    bool fetching;
+    wchar_t status[160];
+} RssState;
+
+typedef struct {
+    HWND hwnd;
+    wchar_t *url;
+} RssFetchRequest;
+
+typedef struct {
+    wchar_t *url;
+    wchar_t *titles[RSS_MAX_ITEMS];
+    wchar_t *links[RSS_MAX_ITEMS];
+    int count;
+    wchar_t error[160];
+} RssFetchResult;
 
 enum {
     CARD_W = 280,
@@ -162,6 +195,8 @@ typedef struct {
     IconCacheItem *icon_cache;
     int icon_cache_count;
     int icon_cache_capacity;
+    RssState rss_feeds[RSS_MAX_FEEDS];
+    int rss_feed_count;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -225,6 +260,11 @@ static void search_update_match(AppState *app);
 static void search_begin(AppState *app);
 static void search_end(AppState *app);
 static void show_category_context_menu(AppState *app, HWND hwnd, int category_index, int x, int y);
+static RssState *find_rss_state(AppState *app, const wchar_t *url);
+static void initialize_rss_states(AppState *app);
+static void start_rss_fetch(AppState *app, RssState *rss);
+static void start_all_rss_fetches(AppState *app);
+static void free_rss_state(RssState *rss);
 
 static wchar_t *wcsdup_local(const wchar_t *src) {
     if (!src) return NULL;
@@ -235,8 +275,284 @@ static wchar_t *wcsdup_local(const wchar_t *src) {
     return copy;
 }
 
+static void free_rss_result(RssFetchResult *result) {
+    int i;
+    if (!result) return;
+    free(result->url);
+    for (i = 0; i < RSS_MAX_ITEMS; ++i) {
+        free(result->titles[i]);
+        free(result->links[i]);
+    }
+    free(result);
+}
+
+static void clear_rss_articles(RssState *rss) {
+    int i;
+    if (!rss) return;
+    for (i = 0; i < RSS_MAX_ITEMS; ++i) {
+        free(rss->titles[i]);
+        free(rss->links[i]);
+        rss->titles[i] = NULL;
+        rss->links[i] = NULL;
+    }
+    rss->count = 0;
+    rss->current = 0;
+}
+
+static void free_rss_state(RssState *rss) {
+    if (!rss) return;
+    clear_rss_articles(rss);
+    free(rss->url);
+    memset(rss, 0, sizeof(*rss));
+}
+
+static wchar_t *decode_xml_text(const wchar_t *src, size_t len) {
+    wchar_t *out;
+    size_t i = 0;
+    size_t written = 0;
+    while (len > 0 && iswspace(*src)) {
+        src++;
+        len--;
+    }
+    while (len > 0 && iswspace(src[len - 1])) len--;
+    if (len >= 12 && wcsncmp(src, L"<![CDATA[", 9) == 0 &&
+        wcsncmp(src + len - 3, L"]]>", 3) == 0) {
+        src += 9;
+        len -= 12;
+    }
+    out = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
+    if (!out) return NULL;
+    while (i < len) {
+        if (src[i] == L'&') {
+            const wchar_t *replacement = NULL;
+            size_t consumed = 0;
+            if (i + 5 <= len && wcsncmp(src + i, L"&amp;", 5) == 0) { replacement = L"&"; consumed = 5; }
+            else if (i + 6 <= len && wcsncmp(src + i, L"&quot;", 6) == 0) { replacement = L"\""; consumed = 6; }
+            else if (i + 6 <= len && wcsncmp(src + i, L"&apos;", 6) == 0) { replacement = L"'"; consumed = 6; }
+            else if (i + 4 <= len && wcsncmp(src + i, L"&lt;", 4) == 0) { replacement = L"<"; consumed = 4; }
+            else if (i + 4 <= len && wcsncmp(src + i, L"&gt;", 4) == 0) { replacement = L">"; consumed = 4; }
+            if (replacement) {
+                out[written++] = replacement[0];
+                i += consumed;
+                continue;
+            }
+        }
+        out[written++] = src[i++];
+    }
+    out[written] = L'\0';
+    return out;
+}
+
+static wchar_t *extract_xml_tag(const wchar_t *block, const wchar_t *limit, const wchar_t *tag) {
+    wchar_t open_tag[32];
+    wchar_t close_tag[32];
+    const wchar_t *open;
+    const wchar_t *value;
+    const wchar_t *close;
+    swprintf(open_tag, ARRAY_COUNT(open_tag), L"<%ls", tag);
+    swprintf(close_tag, ARRAY_COUNT(close_tag), L"</%ls>", tag);
+    open = wcsstr(block, open_tag);
+    if (!open || open >= limit) return NULL;
+    value = wcschr(open, L'>');
+    if (!value || value >= limit) return NULL;
+    value++;
+    close = wcsstr(value, close_tag);
+    if (!close || close > limit) return NULL;
+    return decode_xml_text(value, (size_t)(close - value));
+}
+
+static wchar_t *download_rss_xml(const wchar_t *url, wchar_t *error, size_t error_count) {
+    URL_COMPONENTSW parts;
+    wchar_t host[256] = L"";
+    wchar_t path[2048] = L"";
+    wchar_t extra[1024] = L"";
+    wchar_t object_name[3072];
+    HINTERNET session = NULL;
+    HINTERNET connection = NULL;
+    HINTERNET request = NULL;
+    char *bytes = NULL;
+    size_t length = 0;
+    wchar_t *xml = NULL;
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    memset(&parts, 0, sizeof(parts));
+    parts.dwStructSize = sizeof(parts);
+    parts.lpszHostName = host;
+    parts.dwHostNameLength = ARRAY_COUNT(host);
+    parts.lpszUrlPath = path;
+    parts.dwUrlPathLength = ARRAY_COUNT(path);
+    parts.lpszExtraInfo = extra;
+    parts.dwExtraInfoLength = ARRAY_COUNT(extra);
+    if (!WinHttpCrackUrl(url, 0, 0, &parts)) goto failed;
+    swprintf(object_name, ARRAY_COUNT(object_name), L"%ls%ls", path[0] ? path : L"/", extra);
+    session = WinHttpOpen(L"LaunchBox RSS/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) goto failed;
+    WinHttpSetTimeouts(session, 5000, 5000, 5000, 10000);
+    connection = WinHttpConnect(session, host, parts.nPort, 0);
+    if (!connection) goto failed;
+    request = WinHttpOpenRequest(connection, L"GET", object_name, NULL, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                 parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+    if (!request) goto failed;
+    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request, NULL)) goto failed;
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+                             WINHTTP_NO_HEADER_INDEX) || status < 200 || status >= 300) goto failed;
+    for (;;) {
+        DWORD available = 0;
+        DWORD read = 0;
+        char *grown;
+        if (!WinHttpQueryDataAvailable(request, &available)) goto failed;
+        if (available == 0) break;
+        if (length + available > 2 * 1024 * 1024) goto failed;
+        grown = (char *)realloc(bytes, length + available + 1);
+        if (!grown) goto failed;
+        bytes = grown;
+        if (!WinHttpReadData(request, bytes + length, available, &read)) goto failed;
+        length += read;
+    }
+    if (!bytes || length == 0) goto failed;
+    bytes[length] = '\0';
+    {
+        const char *utf8 = bytes;
+        int needed;
+        if (length >= 3 && (unsigned char)bytes[0] == 0xEF &&
+            (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF) utf8 += 3;
+        needed = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+        if (needed <= 0) goto failed;
+        xml = (wchar_t *)calloc((size_t)needed, sizeof(wchar_t));
+        if (!xml || !MultiByteToWideChar(CP_UTF8, 0, utf8, -1, xml, needed)) goto failed;
+    }
+    free(bytes);
+    WinHttpCloseHandle(request);
+    WinHttpCloseHandle(connection);
+    WinHttpCloseHandle(session);
+    return xml;
+
+failed:
+    if (error && error_count > 0) wcscpy_s(error, error_count, L"Unable to update the news feed");
+    free(bytes);
+    free(xml);
+    if (request) WinHttpCloseHandle(request);
+    if (connection) WinHttpCloseHandle(connection);
+    if (session) WinHttpCloseHandle(session);
+    return NULL;
+}
+
+static void parse_rss_items(const wchar_t *xml, RssFetchResult *result) {
+    const wchar_t *cursor = xml;
+    while (result->count < RSS_MAX_ITEMS) {
+        const wchar_t *item = wcsstr(cursor, L"<item");
+        const wchar_t *body;
+        const wchar_t *end;
+        wchar_t *title;
+        wchar_t *link;
+        if (!item) break;
+        body = wcschr(item, L'>');
+        if (!body) break;
+        body++;
+        end = wcsstr(body, L"</item>");
+        if (!end) break;
+        title = extract_xml_tag(body, end, L"title");
+        link = extract_xml_tag(body, end, L"link");
+        if (title && title[0] && link && link[0]) {
+            result->titles[result->count] = title;
+            result->links[result->count] = link;
+            result->count++;
+        } else {
+            free(title);
+            free(link);
+        }
+        cursor = end + 7;
+    }
+    if (result->count == 0 && !result->error[0]) {
+        wcscpy_s(result->error, ARRAY_COUNT(result->error), L"No news articles were found");
+    }
+}
+
+static DWORD WINAPI rss_fetch_thread_proc(LPVOID parameter) {
+    RssFetchRequest *request = (RssFetchRequest *)parameter;
+    RssFetchResult *result = (RssFetchResult *)calloc(1, sizeof(RssFetchResult));
+    wchar_t *xml = NULL;
+    if (result) {
+        result->url = request->url;
+        request->url = NULL;
+        xml = download_rss_xml(result->url, result->error, ARRAY_COUNT(result->error));
+        if (xml) parse_rss_items(xml, result);
+        free(xml);
+        if (!PostMessageW(request->hwnd, WM_APP_RSS_UPDATED, 0, (LPARAM)result)) {
+            free_rss_result(result);
+        }
+    }
+    free(request->url);
+    free(request);
+    return 0;
+}
+
 static const wchar_t *entry_category_name(const Entry *entry) {
     return (entry->category && entry->category[0]) ? entry->category : L"General";
+}
+
+static RssState *find_rss_state(AppState *app, const wchar_t *url) {
+    int i;
+    if (!app || !url || !url[0]) return NULL;
+    for (i = 0; i < app->rss_feed_count; ++i) {
+        if (app->rss_feeds[i].url && wcscmp(app->rss_feeds[i].url, url) == 0) {
+            return &app->rss_feeds[i];
+        }
+    }
+    return NULL;
+}
+
+static void initialize_rss_states(AppState *app) {
+    int i;
+    if (!app) return;
+    for (i = 0; i < app->rss_feed_count; ++i) free_rss_state(&app->rss_feeds[i]);
+    app->rss_feed_count = 0;
+    for (i = 0; i < app->entries.count && app->rss_feed_count < RSS_MAX_FEEDS; ++i) {
+        const wchar_t *url = app->entries.items[i].rss_url;
+        RssState *rss;
+        if (!url || !url[0] || find_rss_state(app, url)) continue;
+        rss = &app->rss_feeds[app->rss_feed_count];
+        rss->url = wcsdup_local(url);
+        if (!rss->url) continue;
+        wcscpy_s(rss->status, ARRAY_COUNT(rss->status), L"Loading news feed...");
+        app->rss_feed_count++;
+    }
+}
+
+static void start_rss_fetch(AppState *app, RssState *rss) {
+    RssFetchRequest *request;
+    HANDLE thread;
+    if (!app || !app->hwnd || !rss || !rss->url || rss->fetching) return;
+    request = (RssFetchRequest *)calloc(1, sizeof(RssFetchRequest));
+    if (!request) return;
+    request->hwnd = app->hwnd;
+    request->url = wcsdup_local(rss->url);
+    if (!request->url) {
+        free(request);
+        return;
+    }
+    rss->fetching = true;
+    if (rss->count == 0) wcscpy_s(rss->status, ARRAY_COUNT(rss->status), L"Loading news feed...");
+    thread = CreateThread(NULL, 0, rss_fetch_thread_proc, request, 0, NULL);
+    if (!thread) {
+        rss->fetching = false;
+        wcscpy_s(rss->status, ARRAY_COUNT(rss->status), L"Unable to start the news update");
+        free(request->url);
+        free(request);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+static void start_all_rss_fetches(AppState *app) {
+    int i;
+    if (!app) return;
+    for (i = 0; i < app->rss_feed_count; ++i) start_rss_fetch(app, &app->rss_feeds[i]);
 }
 
 static AppState *g_sort_app_ctx;
@@ -1113,6 +1429,7 @@ static void launch_entry_async(const Entry *entry) {
     copy->arguments = wcsdup_local(entry->arguments);
     copy->working_directory = wcsdup_local(entry->working_directory);
     copy->script_file = wcsdup_local(entry->script_file);
+    copy->rss_url = wcsdup_local(entry->rss_url);
     copy->script_count = entry->script_count;
     copy->run_hidden = entry->run_hidden;
     copy->keep_open = entry->keep_open;
@@ -1420,6 +1737,9 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         int cmd_h;
         int title_right = card_rect.right - CARD_PAD;
         int title_left = card_rect.left + CARD_PAD;
+        const wchar_t *description_text = entry->description;
+        bool is_rss = entry->rss_url && entry->rss_url[0];
+        RssState *rss = is_rss ? find_rss_state(app, entry->rss_url) : NULL;
         int entry_category_index = find_category_index(app, entry_category_name(entry));
         HICON icon = get_entry_icon(app, entry);
         bool is_hover = (app->hover_card == i);
@@ -1532,13 +1852,26 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         draw_text_line(memdc, entry->title, (RECT){title_left, card_rect.top + CARD_PAD, title_right, card_rect.top + CARD_PAD + title_h},
                        app->font_card_title, is_category_ghosted ? app->colors.text_muted : app->colors.text_prim,
                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        build_command_text(entry, cmd_text, ARRAY_COUNT(cmd_text));
-        build_dir_text(entry, dir_text, ARRAY_COUNT(dir_text));
+        if (is_rss) {
+            if (rss && rss->count > 0 && rss->current >= 0 && rss->current < rss->count) {
+                description_text = rss->titles[rss->current];
+                swprintf(cmd_text, ARRAY_COUNT(cmd_text), L"Article %d of %d",
+                         rss->current + 1, rss->count);
+            } else {
+                description_text = (rss && rss->status[0]) ? rss->status : L"Loading news feed...";
+                wcscpy_s(cmd_text, ARRAY_COUNT(cmd_text), L"RSS news feed");
+            }
+            swprintf(dir_text, ARRAY_COUNT(dir_text), L"%ls \x00B7 click to open article",
+                     entry->title ? entry->title : L"News");
+        } else {
+            build_command_text(entry, cmd_text, ARRAY_COUNT(cmd_text));
+            build_dir_text(entry, dir_text, ARRAY_COUNT(dir_text));
+        }
 
         content_top = card_rect.top + CARD_PAD + title_h + 8;
         dir_top = card_rect.bottom - CARD_PAD - dir_h;
         available_mid_h = max_i(desc_line_h + cmd_line_h + 8, dir_top - content_top - 8);
-        desc_need = measure_text_height(memdc, entry->description, app->font_small,
+        desc_need = measure_text_height(memdc, description_text, app->font_small,
                                         app->card_w - CARD_PAD * 2, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         cmd_need = measure_text_height(memdc, cmd_text, app->font_mono,
                                        app->card_w - CARD_PAD * 2, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
@@ -1557,7 +1890,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             }
         }
 
-        draw_text_block_clipped(memdc, entry->description,
+        draw_text_block_clipped(memdc, description_text,
                                 (RECT){card_rect.left + CARD_PAD, content_top, card_rect.right - CARD_PAD, content_top + desc_h},
                                 app->font_small, is_category_ghosted ? app->colors.border : app->colors.text_muted,
                                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
@@ -3534,6 +3867,7 @@ static void duplicate_entry_at(AppState *app, int index) {
     copy.arguments = wcsdup_local(src->arguments ? src->arguments : L"");
     copy.working_directory = wcsdup_local(src->working_directory ? src->working_directory : L"");
     copy.script_file = wcsdup_local(src->script_file ? src->script_file : L"");
+    copy.rss_url = wcsdup_local(src->rss_url ? src->rss_url : L"");
     copy.run_hidden = src->run_hidden;
     copy.keep_open = src->keep_open;
     copy.elevated = src->elevated;
@@ -3552,7 +3886,7 @@ static void duplicate_entry_at(AppState *app, int index) {
         }
     }
     if (!copy.category || !copy.title || !copy.description || !copy.command || !copy.arguments ||
-        !copy.working_directory || !copy.script_file) {
+        !copy.working_directory || !copy.script_file || !copy.rss_url) {
         free_entry(&copy);
         show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
         return;
@@ -3618,6 +3952,21 @@ static void launch_card_at(AppState *app, HWND hwnd, int index) {
     Entry *entry;
     if (!app || index < 0 || index >= app->entries.count) return;
     entry = &app->entries.items[index];
+    if (entry->rss_url && entry->rss_url[0]) {
+        RssState *rss = find_rss_state(app, entry->rss_url);
+        app->hover_card = index;
+        app->flash_card = index;
+        KillTimer(hwnd, 1);
+        SetTimer(hwnd, 1, CARD_FLASH_MS, NULL);
+        InvalidateRect(hwnd, NULL, FALSE);
+        if (rss && rss->count > 0 && rss->current >= 0 && rss->current < rss->count &&
+            rss->links[rss->current] && rss->links[rss->current][0]) {
+            ShellExecuteW(hwnd, L"open", rss->links[rss->current], NULL, NULL, SW_SHOWNORMAL);
+        } else {
+            start_rss_fetch(app, rss);
+        }
+        return;
+    }
     if (entry->confirm_before_launch) {
         wchar_t message[320];
         swprintf(message, ARRAY_COUNT(message), L"Launch \"%ls\"?", entry->title ? entry->title : L"");
@@ -3901,7 +4250,47 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 return 0;
             }
+            if (wParam == RSS_CYCLE_TIMER_ID) {
+                int i;
+                for (i = 0; i < app->rss_feed_count; ++i) {
+                    RssState *rss = &app->rss_feeds[i];
+                    if (rss->count > 0) rss->current = (rss->current + 1) % rss->count;
+                    rss->cycles_since_refresh++;
+                    if (rss->cycles_since_refresh >= RSS_REFRESH_CYCLES) {
+                        rss->cycles_since_refresh = 0;
+                        start_rss_fetch(app, rss);
+                    }
+                }
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
+        case WM_APP_RSS_UPDATED: {
+            RssFetchResult *result = (RssFetchResult *)lParam;
+            RssState *rss = result ? find_rss_state(app, result->url) : NULL;
+            if (rss) {
+                rss->fetching = false;
+                if (result->count > 0) {
+                    int i;
+                    clear_rss_articles(rss);
+                    for (i = 0; i < result->count; ++i) {
+                        rss->titles[i] = result->titles[i];
+                        rss->links[i] = result->links[i];
+                        result->titles[i] = NULL;
+                        result->links[i] = NULL;
+                    }
+                    rss->count = result->count;
+                    rss->current = 0;
+                    rss->status[0] = L'\0';
+                } else if (rss->count == 0) {
+                    wcscpy_s(rss->status, ARRAY_COUNT(rss->status),
+                              result->error[0] ? result->error : L"Unable to update the news feed");
+                }
+                rss->cycles_since_refresh = 0;
+            }
+            free_rss_result(result);
+            InvalidateRect(hwnd, NULL, FALSE);
+        } return 0;
         case WM_APP_LAUNCH_STARTED: {
             RunNotify *notify = (RunNotify *)lParam;
             running_add(app, notify->title, notify->category);
@@ -4024,6 +4413,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         } return 0;
         case WM_DESTROY:
             KillTimer(hwnd, 1);
+            KillTimer(hwnd, RSS_CYCLE_TIMER_ID);
             if (!IsIconic(hwnd) && !IsZoomed(hwnd)) {
                 save_window_size(app);
             }
@@ -4033,6 +4423,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             cleanup_fonts_brushes(app);
             free_icon_cache(app);
+            {
+                int i;
+                for (i = 0; i < app->rss_feed_count; ++i) free_rss_state(&app->rss_feeds[i]);
+            }
             free(app->cards);
             free_categories(app);
             free_entries(&app->entries);
@@ -4227,6 +4621,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     }
 
     if (!load_entries(&g_app, g_app.config_path)) return 1;
+    initialize_rss_states(&g_app);
     init_fonts_brushes(&g_app);
     recalc_layout(&g_app,
                   3 * CARD_W + 2 * GRID_GAP + MARGIN * 2,
@@ -4253,6 +4648,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
                                  CW_USEDEFAULT, CW_USEDEFAULT, g_app.form_w, g_app.form_h,
                                  NULL, NULL, instance, NULL);
     if (!g_app.hwnd) return 1;
+
+    SetTimer(g_app.hwnd, RSS_CYCLE_TIMER_ID, RSS_CYCLE_MS, NULL);
+    start_all_rss_fetches(&g_app);
 
     update_window_size_and_position(&g_app);
     ShowWindow(g_app.hwnd, show_cmd ? show_cmd : SW_SHOWNORMAL);
