@@ -97,6 +97,16 @@ static int expect_utf8_feed(void) {
     return passed ? 0 : 1;
 }
 
+static int expect_link_check(const wchar_t *link, bool expected) {
+    bool actual = is_openable_feed_link(link);
+    if (actual != expected) {
+        fwprintf(stderr, L"FAILED: link check for %ls (expected %ls)\n",
+                 link ? link : L"<null>", expected ? L"allowed" : L"rejected");
+        return 1;
+    }
+    return 0;
+}
+
 int main(void) {
     int failures = 0;
     failures += expect_feed(
@@ -109,6 +119,31 @@ int main(void) {
         L"<rss><channel><item><title><![CDATA[<b>Security</b> &amp; <em>Updates</em>]]></title>"
         L"<link>https://example.com/html</link></item></channel></rss>",
         1, L"Security & Updates", L"https://example.com/html");
+    failures += expect_feed(
+        L"RSS numeric character references",
+        L"<rss><channel><item><title>Tom&#039;s &#x26; Jerry&#x2019;s</title>"
+        L"<link>https://example.com/numeric?a=1&#38;b=2</link></item></channel></rss>",
+        1, L"Tom's & Jerry\x2019s", L"https://example.com/numeric?a=1&b=2");
+    failures += expect_feed(
+        L"RSS supplementary character reference",
+        L"<rss><channel><item><title>Launch &#x1F680;</title>"
+        L"<link>https://example.com/launch</link></item></channel></rss>",
+        1, L"Launch \xD83D\xDE80", L"https://example.com/launch");
+    failures += expect_feed(
+        L"RSS nested character references",
+        L"<rss><channel><item><title>Tom&amp;#039;s &amp;amp; Jerry</title>"
+        L"<link>https://example.com/nested</link></item></channel></rss>",
+        1, L"Tom's & Jerry", L"https://example.com/nested");
+    failures += expect_feed(
+        L"RSS nested angle brackets are kept",
+        L"<rss><channel><item><title>Using std::vector&amp;lt;T&amp;gt; and a&amp;lt;b tricks</title>"
+        L"<link>https://example.com/angles</link></item></channel></rss>",
+        1, L"Using std::vector<T> and a<b tricks", L"https://example.com/angles");
+    failures += expect_feed(
+        L"RSS disallowed character references stay literal",
+        L"<rss><channel><item><title>Alert&#7;&#x1B;&#xFFFE;&#9;ok</title>"
+        L"<link>https://example.com/control</link></item></channel></rss>",
+        1, L"Alert&#7;&#x1B;&#xFFFE;\tok", L"https://example.com/control");
     failures += expect_feed(
         L"Atom",
         L"<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry>"
@@ -168,6 +203,18 @@ int main(void) {
         L"</entry></feed>",
         true, false);
     failures += expect_utf8_feed();
+    failures += expect_link_check(L"https://example.com/a?b=1", true);
+    failures += expect_link_check(L"HTTP://example.com/", true);
+    failures += expect_link_check(L"file:///C:/Windows/System32/cmd.exe", false);
+    failures += expect_link_check(L"\\\\attacker\\share\\payload.exe", false);
+    failures += expect_link_check(L"C:\\Windows\\System32\\cmd.exe", false);
+    failures += expect_link_check(L"ms-settings:", false);
+    failures += expect_link_check(L"javascript:alert(1)", false);
+    failures += expect_link_check(L"http:///etc/passwd", false);
+    failures += expect_link_check(L"http://\\\\attacker\\share", false);
+    failures += expect_link_check(L"https://example.com/a\nb", false);
+    failures += expect_link_check(L"", false);
+    failures += expect_link_check(NULL, false);
     if (failures) return 1;
     puts("Feed parser tests passed");
     return 0;

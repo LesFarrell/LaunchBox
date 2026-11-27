@@ -230,6 +230,37 @@ static wchar_t *parse_json_string_w(JsonParser *p) {
     return wide;
 }
 
+static bool escape_drawtext_ampersands(wchar_t **value) {
+    const wchar_t *src;
+    wchar_t *escaped;
+    size_t length;
+    size_t extra = 0;
+    size_t read;
+    size_t written = 0;
+    if (!value || !*value) return false;
+    src = *value;
+    length = wcslen(src);
+    for (read = 0; read < length; ++read) {
+        if (src[read] != L'&') continue;
+        if (read + 1 < length && src[read + 1] == L'&') read++;
+        else extra++;
+    }
+    if (extra == 0) return true;
+    escaped = (wchar_t *)calloc(length + extra + 1, sizeof(wchar_t));
+    if (!escaped) return false;
+    for (read = 0; read < length; ++read) {
+        escaped[written++] = src[read];
+        if (src[read] == L'&') {
+            if (read + 1 < length && src[read + 1] == L'&') escaped[written++] = src[++read];
+            else escaped[written++] = L'&';
+        }
+    }
+    escaped[written] = L'\0';
+    free(*value);
+    *value = escaped;
+    return true;
+}
+
 static bool skip_json_value(JsonParser *p);
 
 static bool skip_json_array(JsonParser *p) {
@@ -418,8 +449,10 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
     if (!entry->working_directory) entry->working_directory = wcsdup_local(L"");
     if (!entry->script_file) entry->script_file = wcsdup_local(L"");
     if (!entry->rss_url) entry->rss_url = wcsdup_local(L"");
-    return entry->category && entry->title && entry->description && entry->command && entry->arguments &&
-           entry->working_directory && entry->script_file && entry->rss_url;
+    if (!(entry->category && entry->title && entry->description && entry->command && entry->arguments &&
+          entry->working_directory && entry->script_file && entry->rss_url)) return false;
+    return escape_drawtext_ampersands(&entry->category) &&
+           escape_drawtext_ampersands(&entry->title);
 }
 
 static bool parse_entries_json(const char *json, EntryList *list) {
@@ -430,7 +463,10 @@ static bool parse_entries_json(const char *json, EntryList *list) {
     if (consume_char(&p, ']')) return true;
     while (true) {
         Entry entry;
-        if (!parse_entry_object(&p, &entry)) return false;
+        if (!parse_entry_object(&p, &entry)) {
+            free_entry(&entry);
+            return false;
+        }
         if (!append_entry(list, &entry)) {
             free_entry(&entry);
             return false;
@@ -522,7 +558,7 @@ static bool buf_append_json_string(char **buf, size_t *len, size_t *cap, const w
             case '\t': ok = buf_append_str(buf, len, cap, "\\t"); break;
             default:
                 if (*p < 0x20) {
-                    sprintf(esc, "\\u%04x", *p);
+                    sprintf_s(esc, sizeof(esc), "\\u%04x", *p);
                     ok = buf_append_str(buf, len, cap, esc);
                 } else {
                     char one[2] = { (char)*p, '\0' };
@@ -533,6 +569,24 @@ static bool buf_append_json_string(char **buf, size_t *len, size_t *cap, const w
     }
     if (ok) ok = buf_append_str(buf, len, cap, "\"");
     free(utf8);
+    return ok;
+}
+
+static bool buf_append_drawtext_json_string(char **buf, size_t *len, size_t *cap,
+                                            const wchar_t *value) {
+    size_t length = wcslen(value);
+    size_t read;
+    size_t written = 0;
+    wchar_t *plain = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
+    bool ok;
+    if (!plain) return false;
+    for (read = 0; read < length; ++read) {
+        plain[written++] = value[read];
+        if (value[read] == L'&' && read + 1 < length && value[read + 1] == L'&') read++;
+    }
+    plain[written] = L'\0';
+    ok = buf_append_json_string(buf, len, cap, plain);
+    free(plain);
     return ok;
 }
 
@@ -560,12 +614,13 @@ bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) 
         int j;
         char sort_order_text[32];
         ok = ok && buf_append_str(&buf, &len, &cap, "  {\r\n    \"title\": ");
-        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->title);
+        ok = ok && buf_append_drawtext_json_string(&buf, &len, &cap, entry->title);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"description\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->description);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"category\": ");
-        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->category);
-        sprintf(sort_order_text, ",\r\n    \"sortOrder\": %d", entry->sort_order);
+        ok = ok && buf_append_drawtext_json_string(&buf, &len, &cap, entry->category);
+        sprintf_s(sort_order_text, sizeof(sort_order_text),
+                  ",\r\n    \"sortOrder\": %d", entry->sort_order);
         ok = ok && buf_append_str(&buf, &len, &cap, sort_order_text);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"command\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->command);

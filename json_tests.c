@@ -1,0 +1,72 @@
+#include "json.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+static int write_fixture(const wchar_t *path) {
+    static const char json[] =
+        "["
+        "{\"title\":\"Research & Development\",\"category\":\"Files & Storage\"},"
+        "{\"title\":\"Already && Escaped\",\"category\":\"Audio && Display\"}"
+        "]";
+    FILE *file = NULL;
+    if (_wfopen_s(&file, path, L"wb") != 0 || !file) return 0;
+    if (fwrite(json, 1, sizeof(json) - 1, file) != sizeof(json) - 1) {
+        fclose(file);
+        return 0;
+    }
+    return fclose(file) == 0;
+}
+
+static char *read_file(const wchar_t *path) {
+    FILE *file = NULL;
+    long length;
+    char *text;
+    if (_wfopen_s(&file, path, L"rb") != 0 || !file) return NULL;
+    if (fseek(file, 0, SEEK_END) != 0 || (length = ftell(file)) < 0 ||
+        fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    text = (char *)calloc((size_t)length + 1, 1);
+    if (!text || fread(text, 1, (size_t)length, file) != (size_t)length) {
+        free(text);
+        fclose(file);
+        return NULL;
+    }
+    fclose(file);
+    return text;
+}
+
+int main(void) {
+    const wchar_t *input_path = L"json_test_input.tmp";
+    const wchar_t *output_path = L"json_test_output.tmp";
+    EntryList entries = {0};
+    char *saved = NULL;
+    int passed = 0;
+    if (!write_fixture(input_path)) goto done;
+    if (load_entries_from_file(input_path, &entries) != JSON_LOAD_OK || entries.count != 2) goto done;
+    if (wcscmp(entries.items[0].title, L"Research && Development") != 0 ||
+        wcscmp(entries.items[0].category, L"Files && Storage") != 0 ||
+        wcscmp(entries.items[1].title, L"Already && Escaped") != 0 ||
+        wcscmp(entries.items[1].category, L"Audio && Display") != 0) goto done;
+    if (!save_entries_to_file(output_path, &entries)) goto done;
+    saved = read_file(output_path);
+    if (!saved || !strstr(saved, "Research & Development") ||
+        !strstr(saved, "Already & Escaped") || strstr(saved, "Research && Development")) goto done;
+    passed = 1;
+
+done:
+    free(saved);
+    free_entries(&entries);
+    _wremove(input_path);
+    _wremove(output_path);
+    if (!passed) {
+        fputs("JSON parser tests failed\n", stderr);
+        return 1;
+    }
+    puts("JSON parser tests passed");
+    return 0;
+}

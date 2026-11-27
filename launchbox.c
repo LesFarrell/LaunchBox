@@ -37,7 +37,6 @@
 #define WM_APP_RSS_UPDATED    (WM_APP + 3)
 
 #define RSS_MAX_ITEMS 20
-#define RSS_MAX_FEEDS 8
 #define RSS_CYCLE_TIMER_ID 2
 #define RSS_CYCLE_MS 30000
 #define RSS_REFRESH_CYCLES 120
@@ -196,8 +195,9 @@ typedef struct {
     IconCacheItem *icon_cache;
     int icon_cache_count;
     int icon_cache_capacity;
-    RssState rss_feeds[RSS_MAX_FEEDS];
+    RssState *rss_feeds;
     int rss_feed_count;
+    int rss_feed_capacity;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -418,16 +418,33 @@ static RssState *find_rss_state(AppState *app, const wchar_t *url) {
     return NULL;
 }
 
-static void initialize_rss_states(AppState *app) {
+static void free_rss_states(AppState *app) {
     int i;
     if (!app) return;
     for (i = 0; i < app->rss_feed_count; ++i) free_rss_state(&app->rss_feeds[i]);
+    free(app->rss_feeds);
+    app->rss_feeds = NULL;
     app->rss_feed_count = 0;
-    for (i = 0; i < app->entries.count && app->rss_feed_count < RSS_MAX_FEEDS; ++i) {
+    app->rss_feed_capacity = 0;
+}
+
+static void initialize_rss_states(AppState *app) {
+    int i;
+    if (!app) return;
+    free_rss_states(app);
+    for (i = 0; i < app->entries.count; ++i) {
         const wchar_t *url = app->entries.items[i].rss_url;
         RssState *rss;
         if (!url || !url[0] || find_rss_state(app, url)) continue;
+        if (app->rss_feed_count == app->rss_feed_capacity) {
+            int new_cap = app->rss_feed_capacity == 0 ? 8 : app->rss_feed_capacity * 2;
+            RssState *feeds = (RssState *)realloc(app->rss_feeds, (size_t)new_cap * sizeof(RssState));
+            if (!feeds) break;
+            app->rss_feeds = feeds;
+            app->rss_feed_capacity = new_cap;
+        }
         rss = &app->rss_feeds[app->rss_feed_count];
+        memset(rss, 0, sizeof(*rss));
         rss->url = wcsdup_local(url);
         if (!rss->url) continue;
         wcscpy_s(rss->status, ARRAY_COUNT(rss->status), L"Loading news feed...");
@@ -3897,7 +3914,11 @@ static void launch_card_at(AppState *app, HWND hwnd, int index) {
         InvalidateRect(hwnd, NULL, FALSE);
         if (rss && rss->count > 0 && rss->current >= 0 && rss->current < rss->count &&
             rss->links[rss->current] && rss->links[rss->current][0]) {
-            ShellExecuteW(hwnd, L"open", rss->links[rss->current], NULL, NULL, SW_SHOWNORMAL);
+            if (is_openable_feed_link(rss->links[rss->current])) {
+                ShellExecuteW(hwnd, L"open", rss->links[rss->current], NULL, NULL, SW_SHOWNORMAL);
+            } else {
+                show_error_box(L"LaunchBox", L"This news article link is not a web address and was not opened.");
+            }
         } else {
             start_rss_fetch(app, rss);
         }
@@ -4359,10 +4380,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             cleanup_fonts_brushes(app);
             free_icon_cache(app);
-            {
-                int i;
-                for (i = 0; i < app->rss_feed_count; ++i) free_rss_state(&app->rss_feeds[i]);
-            }
+            free_rss_states(app);
             free(app->cards);
             free_categories(app);
             free_entries(&app->entries);

@@ -79,6 +79,14 @@ wchar_t *decode_feed_document(const unsigned char *bytes, size_t length) {
     return text;
 }
 
+/* XML 1.0 Char production: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF] */
+static bool is_xml_char(uint32_t value) {
+    if (value == 0x9U || value == 0xAU || value == 0xDU) return true;
+    if (value >= 0x20U && value <= 0xD7FFU) return true;
+    if (value >= 0xE000U && value <= 0xFFFDU) return true;
+    return value >= 0x10000U && value <= 0x10FFFFU;
+}
+
 static wchar_t *decode_xml_text(const wchar_t *src, size_t len) {
     wchar_t *out;
     size_t i = 0;
@@ -108,6 +116,44 @@ static wchar_t *decode_xml_text(const wchar_t *src, size_t len) {
                 out[written++] = replacement[0];
                 i += consumed;
                 continue;
+            }
+            if (i + 3 < len && src[i + 1] == L'#') {
+                size_t cursor = i + 2;
+                unsigned int base = 10;
+                uint32_t value = 0;
+                bool has_digit = false;
+                bool valid = true;
+                if (cursor < len && (src[cursor] == L'x' || src[cursor] == L'X')) {
+                    base = 16;
+                    cursor++;
+                }
+                while (cursor < len && src[cursor] != L';') {
+                    unsigned int digit;
+                    wchar_t ch = src[cursor];
+                    if (ch >= L'0' && ch <= L'9') digit = (unsigned int)(ch - L'0');
+                    else if (base == 16 && ch >= L'a' && ch <= L'f') digit = 10U + (unsigned int)(ch - L'a');
+                    else if (base == 16 && ch >= L'A' && ch <= L'F') digit = 10U + (unsigned int)(ch - L'A');
+                    else { valid = false; break; }
+                    if (digit >= base || value > (0x10FFFFU - digit) / base) {
+                        valid = false;
+                        break;
+                    }
+                    value = value * base + digit;
+                    has_digit = true;
+                    cursor++;
+                }
+                if (valid && has_digit && cursor < len && src[cursor] == L';' &&
+                    is_xml_char(value)) {
+                    if (value <= 0xFFFFU) {
+                        out[written++] = (wchar_t)value;
+                    } else {
+                        value -= 0x10000U;
+                        out[written++] = (wchar_t)(0xD800U + (value >> 10));
+                        out[written++] = (wchar_t)(0xDC00U + (value & 0x3FFU));
+                    }
+                    i = cursor + 1;
+                    continue;
+                }
             }
         }
         out[written++] = src[i++];
@@ -278,6 +324,13 @@ static int parse_blocks(const wchar_t *xml, const wchar_t *block_tag,
             wchar_t *plain_title = strip_html_markup(title);
             free(title);
             title = plain_title;
+            if (title) {
+                /* Second decode handles double-escaped feeds (&amp;#039;). Its output is
+                   not markup-stripped: any '<' it produces was escaped text, not a tag. */
+                wchar_t *decoded_title = decode_xml_text(title, wcslen(title));
+                free(title);
+                title = decoded_title;
+            }
         }
         link = atom ? extract_atom_link(body, end, link_tag)
                     : extract_xml_tag(body, end, link_tag);
@@ -292,6 +345,25 @@ static int parse_blocks(const wchar_t *xml, const wchar_t *block_tag,
         cursor = end + wcslen(close_tag);
     }
     return count;
+}
+
+/* Feed links are untrusted: only allow absolute http(s) URLs with a host and no
+   control characters, so ShellExecute can't be pointed at local/UNC files or
+   other protocol handlers. */
+bool is_openable_feed_link(const wchar_t *link) {
+    size_t prefix_len;
+    const wchar_t *cursor;
+    if (!link) return false;
+    if (_wcsnicmp(link, L"https://", 8) == 0) prefix_len = 8;
+    else if (_wcsnicmp(link, L"http://", 7) == 0) prefix_len = 7;
+    else return false;
+    if (link[prefix_len] == L'\0' || link[prefix_len] == L'/' || link[prefix_len] == L'\\') {
+        return false;
+    }
+    for (cursor = link; *cursor; ++cursor) {
+        if (*cursor < 0x20 || *cursor == 0x7F) return false;
+    }
+    return true;
 }
 
 int parse_feed_items(const wchar_t *xml, wchar_t **titles, wchar_t **links, int max_items) {

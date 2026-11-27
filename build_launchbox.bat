@@ -25,9 +25,16 @@ if errorlevel 1 exit /b %errorlevel%
 if /i "%~1"=="test" (
     cl.exe /nologo /W4 /WX /MT /utf-8 feed_parser_tests.c feed_parser.c /Fe:feed_parser_tests.exe
     if errorlevel 1 exit /b !errorlevel!
-    feed_parser_tests.exe
+    .\feed_parser_tests.exe
     set "TEST_ERROR=!errorlevel!"
     del /q feed_parser_tests.exe feed_parser_tests.obj feed_parser.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 json_tests.c json.c /Fe:json_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\json_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q json_tests.exe json_tests.obj json.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 )
 
