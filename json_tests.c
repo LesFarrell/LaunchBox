@@ -8,7 +8,7 @@
 static int write_fixture(const wchar_t *path) {
     static const char json[] =
         "["
-        "{\"title\":\"Research & Development\",\"category\":\"Files & Storage\"},"
+        "{\"title\":\"Research & Development\",\"category\":\"Files & Storage\",\"cardType\":\"cpu\"},"
         "{\"title\":\"Already && Escaped\",\"category\":\"Audio && Display\"}"
         "]";
     FILE *file = NULL;
@@ -50,8 +50,10 @@ int main(void) {
     if (load_entries_from_file(input_path, &entries) != JSON_LOAD_OK || entries.count != 2) goto done;
     if (wcscmp(entries.items[0].title, L"Research && Development") != 0 ||
         wcscmp(entries.items[0].category, L"Files && Storage") != 0 ||
+        wcscmp(entries.items[0].card_type, L"cpu") != 0 ||
         wcscmp(entries.items[1].title, L"Already && Escaped") != 0 ||
-        wcscmp(entries.items[1].category, L"Audio && Display") != 0) goto done;
+        wcscmp(entries.items[1].category, L"Audio && Display") != 0 ||
+        entries.items[1].card_type[0] != L'\0') goto done;
     if (!save_entries_to_file(output_path, &entries)) goto done;
     saved = read_file(output_path);
     if (!saved || !strstr(saved, "Research & Development") ||

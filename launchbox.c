@@ -1,3 +1,6 @@
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
@@ -5,6 +8,8 @@
 #include <shlwapi.h>
 #include <commdlg.h>
 #include <winhttp.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #include "json.h"
 #include "palette.h"
 #include "dialogs.h"
@@ -27,6 +32,7 @@
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "pdh.lib")
 
 #define IDI_APP 101
 
@@ -40,6 +46,9 @@
 #define RSS_CYCLE_TIMER_ID 2
 #define RSS_CYCLE_MS 30000
 #define RSS_REFRESH_CYCLES 120
+#define MONITOR_TIMER_ID 3
+#define MONITOR_SAMPLE_MS 1000
+#define MONITOR_HISTORY 60
 
 typedef struct {
     wchar_t *title;
@@ -79,6 +88,31 @@ typedef struct {
     int count;
     wchar_t error[160];
 } RssFetchResult;
+
+typedef struct {
+    double cpu[MONITOR_HISTORY];
+    double memory[MONITOR_HISTORY];
+    double disk_read[MONITOR_HISTORY];
+    double disk_write[MONITOR_HISTORY];
+    double network_down[MONITOR_HISTORY];
+    double network_up[MONITOR_HISTORY];
+    int count;
+    ULONGLONG previous_idle;
+    ULONGLONG previous_kernel;
+    ULONGLONG previous_user;
+    bool cpu_ready;
+    DWORD logical_processors;
+    DWORD memory_load;
+    ULONGLONG memory_total;
+    ULONGLONG memory_used;
+    PDH_HQUERY disk_query;
+    PDH_HCOUNTER disk_read_counter;
+    PDH_HCOUNTER disk_write_counter;
+    PDH_HCOUNTER network_down_counter;
+    PDH_HCOUNTER network_up_counter;
+    bool disk_ready;
+    bool network_ready;
+} MonitorState;
 
 enum {
     CARD_W = 280,
@@ -198,6 +232,7 @@ typedef struct {
     RssState *rss_feeds;
     int rss_feed_count;
     int rss_feed_capacity;
+    MonitorState monitor;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -266,6 +301,9 @@ static void initialize_rss_states(AppState *app);
 static void start_rss_fetch(AppState *app, RssState *rss);
 static void start_all_rss_fetches(AppState *app);
 static void free_rss_state(RssState *rss);
+static void initialize_monitor_state(AppState *app);
+static void sample_monitor_state(AppState *app);
+static void cleanup_monitor_state(AppState *app);
 
 static wchar_t *wcsdup_local(const wchar_t *src) {
     if (!src) return NULL;
@@ -305,6 +343,168 @@ static void free_rss_state(RssState *rss) {
     clear_rss_articles(rss);
     free(rss->url);
     memset(rss, 0, sizeof(*rss));
+}
+
+static ULONGLONG filetime_value(FILETIME value) {
+    ULARGE_INTEGER combined;
+    combined.LowPart = value.dwLowDateTime;
+    combined.HighPart = value.dwHighDateTime;
+    return combined.QuadPart;
+}
+
+static bool pdh_value(PDH_HCOUNTER counter, double *value) {
+    PDH_FMT_COUNTERVALUE formatted;
+    DWORD type = 0;
+    PDH_STATUS status = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, &type, &formatted);
+    if (status != ERROR_SUCCESS ||
+        (formatted.CStatus != PDH_CSTATUS_VALID_DATA && formatted.CStatus != PDH_CSTATUS_NEW_DATA)) return false;
+    *value = formatted.doubleValue > 0.0 ? formatted.doubleValue : 0.0;
+    return true;
+}
+
+static bool pdh_array_sum(PDH_HCOUNTER counter, double *value) {
+    DWORD size = 0;
+    DWORD count = 0;
+    PDH_FMT_COUNTERVALUE_ITEM_W *items = NULL;
+    PDH_STATUS status;
+    DWORD i;
+    double total = 0.0;
+    status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, NULL);
+    if (status != PDH_MORE_DATA || size == 0) return false;
+    items = (PDH_FMT_COUNTERVALUE_ITEM_W *)malloc(size);
+    if (!items) return false;
+    status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, items);
+    if (status != ERROR_SUCCESS) {
+        free(items);
+        return false;
+    }
+    for (i = 0; i < count; ++i) {
+        if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA ||
+            items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA) {
+            if (items[i].FmtValue.doubleValue > 0.0) total += items[i].FmtValue.doubleValue;
+        }
+    }
+    free(items);
+    *value = total;
+    return true;
+}
+
+static void monitor_push(MonitorState *monitor, double cpu, double memory,
+                         double disk_read, double disk_write,
+                         double network_down, double network_up) {
+    int index;
+    if (monitor->count == MONITOR_HISTORY) {
+        memmove(monitor->cpu, monitor->cpu + 1, sizeof(monitor->cpu) - sizeof(monitor->cpu[0]));
+        memmove(monitor->memory, monitor->memory + 1, sizeof(monitor->memory) - sizeof(monitor->memory[0]));
+        memmove(monitor->disk_read, monitor->disk_read + 1, sizeof(monitor->disk_read) - sizeof(monitor->disk_read[0]));
+        memmove(monitor->disk_write, monitor->disk_write + 1, sizeof(monitor->disk_write) - sizeof(monitor->disk_write[0]));
+        memmove(monitor->network_down, monitor->network_down + 1, sizeof(monitor->network_down) - sizeof(monitor->network_down[0]));
+        memmove(monitor->network_up, monitor->network_up + 1, sizeof(monitor->network_up) - sizeof(monitor->network_up[0]));
+        index = MONITOR_HISTORY - 1;
+    } else {
+        index = monitor->count++;
+    }
+    monitor->cpu[index] = cpu;
+    monitor->memory[index] = memory;
+    monitor->disk_read[index] = disk_read;
+    monitor->disk_write[index] = disk_write;
+    monitor->network_down[index] = network_down;
+    monitor->network_up[index] = network_up;
+}
+
+static void sample_monitor_state(AppState *app) {
+    MonitorState *monitor = &app->monitor;
+    FILETIME idle_time;
+    FILETIME kernel_time;
+    FILETIME user_time;
+    MEMORYSTATUSEX memory;
+    ULONGLONG idle;
+    ULONGLONG kernel;
+    ULONGLONG user;
+    double cpu = 0.0;
+    double memory_percent = 0.0;
+    double disk_read = 0.0;
+    double disk_write = 0.0;
+    double network_down = 0.0;
+    double network_up = 0.0;
+
+    if (GetSystemTimes(&idle_time, &kernel_time, &user_time)) {
+        idle = filetime_value(idle_time);
+        kernel = filetime_value(kernel_time);
+        user = filetime_value(user_time);
+        if (monitor->cpu_ready) {
+            ULONGLONG idle_delta = idle - monitor->previous_idle;
+            ULONGLONG total_delta = (kernel - monitor->previous_kernel) + (user - monitor->previous_user);
+            if (total_delta > 0 && idle_delta <= total_delta) {
+                cpu = 100.0 * (double)(total_delta - idle_delta) / (double)total_delta;
+            }
+        }
+        monitor->previous_idle = idle;
+        monitor->previous_kernel = kernel;
+        monitor->previous_user = user;
+        monitor->cpu_ready = true;
+    }
+
+    memset(&memory, 0, sizeof(memory));
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory)) {
+        monitor->memory_load = memory.dwMemoryLoad;
+        monitor->memory_total = memory.ullTotalPhys;
+        monitor->memory_used = memory.ullTotalPhys - memory.ullAvailPhys;
+        memory_percent = (double)memory.dwMemoryLoad;
+    }
+
+    if (monitor->disk_query && PdhCollectQueryData(monitor->disk_query) == ERROR_SUCCESS) {
+        if (monitor->disk_ready) {
+            pdh_value(monitor->disk_read_counter, &disk_read);
+            pdh_value(monitor->disk_write_counter, &disk_write);
+        }
+        if (monitor->network_ready) {
+            pdh_array_sum(monitor->network_down_counter, &network_down);
+            pdh_array_sum(monitor->network_up_counter, &network_up);
+        }
+    }
+
+    monitor_push(monitor, cpu, memory_percent, disk_read, disk_write, network_down, network_up);
+}
+
+static void initialize_monitor_state(AppState *app) {
+    MonitorState *monitor = &app->monitor;
+    bool disk_read_added = false;
+    bool disk_write_added = false;
+    bool network_down_added = false;
+    bool network_up_added = false;
+    memset(monitor, 0, sizeof(*monitor));
+    monitor->logical_processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (PdhOpenQueryW(NULL, 0, &monitor->disk_query) == ERROR_SUCCESS) {
+        disk_read_added = PdhAddEnglishCounterW(monitor->disk_query,
+                                                 L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec", 0,
+                                                 &monitor->disk_read_counter) == ERROR_SUCCESS;
+        disk_write_added = PdhAddEnglishCounterW(monitor->disk_query,
+                                                  L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec", 0,
+                                                  &monitor->disk_write_counter) == ERROR_SUCCESS;
+        network_down_added = PdhAddEnglishCounterW(monitor->disk_query,
+                                                    L"\\Network Interface(*)\\Bytes Received/sec", 0,
+                                                    &monitor->network_down_counter) == ERROR_SUCCESS;
+        network_up_added = PdhAddEnglishCounterW(monitor->disk_query,
+                                                  L"\\Network Interface(*)\\Bytes Sent/sec", 0,
+                                                  &monitor->network_up_counter) == ERROR_SUCCESS;
+        monitor->disk_ready = disk_read_added && disk_write_added;
+        monitor->network_ready = network_down_added && network_up_added;
+        if ((monitor->disk_ready || monitor->network_ready) &&
+            PdhCollectQueryData(monitor->disk_query) == ERROR_SUCCESS) {
+            sample_monitor_state(app);
+            return;
+        }
+        PdhCloseQuery(monitor->disk_query);
+        monitor->disk_query = NULL;
+    }
+    sample_monitor_state(app);
+}
+
+static void cleanup_monitor_state(AppState *app) {
+    if (app->monitor.disk_query) PdhCloseQuery(app->monitor.disk_query);
+    memset(&app->monitor, 0, sizeof(app->monitor));
 }
 
 static wchar_t *download_rss_xml(const wchar_t *url, wchar_t *error, size_t error_count) {
@@ -591,10 +791,25 @@ static int measure_line_height(HDC hdc, HFONT font) {
     return measure_text_height(hdc, L"Ag", font, 512, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+static bool entry_is_monitor(const Entry *entry) {
+    if (!entry || !entry->card_type || !entry->card_type[0]) return false;
+    return _wcsicmp(entry->card_type, L"cpu") == 0 ||
+           _wcsicmp(entry->card_type, L"memory") == 0 ||
+           _wcsicmp(entry->card_type, L"disk") == 0 ||
+           _wcsicmp(entry->card_type, L"network") == 0;
+}
+
+static const wchar_t *monitor_launch_target(const Entry *entry) {
+    if (!entry_is_monitor(entry)) return NULL;
+    if (_wcsicmp(entry->card_type, L"cpu") == 0 ||
+        _wcsicmp(entry->card_type, L"memory") == 0) return L"taskmgr.exe";
+    return L"resmon.exe";
+}
+
 static int calculate_card_height(AppState *app, HDC hdc, const Entry *entry) {
     (void)app;
     (void)hdc;
-    (void)entry;
+    if (entry_is_monitor(entry)) return 150;
     return CARD_H_MIN;
 }
 
@@ -604,6 +819,28 @@ static int find_category_index(const AppState *app, const wchar_t *name) {
         if (wcscmp(app->categories[i].name, name) == 0) return i;
     }
     return -1;
+}
+
+static bool app_has_monitor_cards(const AppState *app) {
+    int i;
+    for (i = 0; i < app->entries.count; ++i) {
+        if (entry_is_monitor(&app->entries.items[i])) return true;
+    }
+    return false;
+}
+
+static void invalidate_visible_monitor_cards(AppState *app) {
+    int i;
+    for (i = 0; i < app->entries.count; ++i) {
+        int category_index;
+        RECT rect;
+        if (!entry_is_monitor(&app->entries.items[i])) continue;
+        category_index = find_category_index(app, entry_category_name(&app->entries.items[i]));
+        if (category_index >= 0 && app->categories[category_index].collapsed) continue;
+        rect = app->cards[i].rect;
+        OffsetRect(&rect, 0, HEADER_H - app->scroll_y);
+        InvalidateRect(app->hwnd, &rect, FALSE);
+    }
 }
 
 static void free_categories(AppState *app) {
@@ -1358,6 +1595,7 @@ static void launch_entry_async(const Entry *entry) {
     copy->working_directory = wcsdup_local(entry->working_directory);
     copy->script_file = wcsdup_local(entry->script_file);
     copy->rss_url = wcsdup_local(entry->rss_url);
+    copy->card_type = wcsdup_local(entry->card_type);
     copy->script_count = entry->script_count;
     copy->run_hidden = entry->run_hidden;
     copy->keep_open = entry->keep_open;
@@ -1547,6 +1785,131 @@ static void draw_footer_button(HDC hdc, const AppState *app, const FooterButton 
     }
 }
 
+static void format_rate(double bytes_per_second, wchar_t *text, size_t count) {
+    if (bytes_per_second >= 1024.0 * 1024.0 * 1024.0) {
+        swprintf(text, count, L"%.1f GB/s", bytes_per_second / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes_per_second >= 1024.0 * 1024.0) {
+        swprintf(text, count, L"%.1f MB/s", bytes_per_second / (1024.0 * 1024.0));
+    } else if (bytes_per_second >= 1024.0) {
+        swprintf(text, count, L"%.1f KB/s", bytes_per_second / 1024.0);
+    } else {
+        swprintf(text, count, L"%.0f B/s", bytes_per_second);
+    }
+}
+
+static double monitor_graph_max(const double *first, const double *second, int count, double fixed_max) {
+    double maximum = fixed_max;
+    int i;
+    if (maximum > 0.0) return maximum;
+    for (i = 0; i < count; ++i) {
+        if (first && first[i] > maximum) maximum = first[i];
+        if (second && second[i] > maximum) maximum = second[i];
+    }
+    return maximum > 0.0 ? maximum * 1.1 : 1.0;
+}
+
+static void draw_monitor_series(HDC hdc, RECT rect, const double *values, int count,
+                                double maximum, COLORREF color) {
+    POINT points[MONITOR_HISTORY];
+    HPEN pen;
+    HPEN old_pen;
+    int width = max_i(1, rect.right - rect.left - 2);
+    int height = max_i(1, rect.bottom - rect.top - 2);
+    int i;
+    if (!values || count <= 0 || maximum <= 0.0) return;
+    for (i = 0; i < count; ++i) {
+        double value = values[i] < maximum ? values[i] : maximum;
+        points[i].x = rect.left + 1 + (count > 1 ? (i * width) / (count - 1) : width);
+        points[i].y = rect.bottom - 2 - (int)((value / maximum) * height);
+    }
+    pen = CreatePen(PS_SOLID, 2, color);
+    old_pen = (HPEN)SelectObject(hdc, pen);
+    if (count == 1) SetPixel(hdc, points[0].x, points[0].y, color);
+    else Polyline(hdc, points, count);
+    SelectObject(hdc, old_pen);
+    DeleteObject(pen);
+}
+
+static void draw_monitor_graph(HDC hdc, const AppState *app, RECT rect,
+                               const double *first, const double *second,
+                               int count, double fixed_max, bool ghosted) {
+    double maximum = monitor_graph_max(first, second, count, fixed_max);
+    HPEN grid_pen = CreatePen(PS_DOT, 1, app->colors.border);
+    HPEN old_pen = (HPEN)SelectObject(hdc, grid_pen);
+    HBRUSH old_brush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    int middle = rect.top + (rect.bottom - rect.top) / 2;
+    Rectangle(hdc, rect.left, rect.top, rect.right, rect.bottom);
+    MoveToEx(hdc, rect.left + 1, middle, NULL);
+    LineTo(hdc, rect.right - 1, middle);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(grid_pen);
+    draw_monitor_series(hdc, rect, first, count, maximum,
+                        ghosted ? app->colors.border : app->colors.accent_hov);
+    if (second) {
+        draw_monitor_series(hdc, rect, second, count, maximum,
+                            ghosted ? app->colors.text_muted : app->colors.text_mono);
+    }
+}
+
+static void draw_monitor_content(HDC hdc, const AppState *app, const Entry *entry,
+                                 RECT card_rect, int title_h, bool ghosted) {
+    const MonitorState *monitor = &app->monitor;
+    wchar_t value_text[192];
+    wchar_t footer_text[96];
+    wchar_t first_rate[48];
+    wchar_t second_rate[48];
+    const double *first = NULL;
+    const double *second = NULL;
+    double fixed_max = 0.0;
+    int latest = monitor->count > 0 ? monitor->count - 1 : 0;
+    RECT value_rect = {card_rect.left + CARD_PAD, card_rect.top + CARD_PAD + title_h + 5,
+                       card_rect.right - CARD_PAD, card_rect.top + CARD_PAD + title_h + 22};
+    RECT graph_rect = {card_rect.left + CARD_PAD, value_rect.bottom + 3,
+                       card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD - 19};
+    RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 14,
+                        card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
+
+    if (_wcsicmp(entry->card_type, L"cpu") == 0) {
+        double current = monitor->count > 0 ? monitor->cpu[latest] : 0.0;
+        swprintf(value_text, ARRAY_COUNT(value_text), L"%.0f%% usage  |  %lu logical processors",
+                 current, (unsigned long)monitor->logical_processors);
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Task Manager");
+        first = monitor->cpu;
+        fixed_max = 100.0;
+    } else if (_wcsicmp(entry->card_type, L"memory") == 0) {
+        double used_gb = (double)monitor->memory_used / (1024.0 * 1024.0 * 1024.0);
+        double total_gb = (double)monitor->memory_total / (1024.0 * 1024.0 * 1024.0);
+        swprintf(value_text, ARRAY_COUNT(value_text), L"%.1f / %.1f GB used  |  %lu%%",
+                 used_gb, total_gb, (unsigned long)monitor->memory_load);
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Task Manager");
+        first = monitor->memory;
+        fixed_max = 100.0;
+    } else if (_wcsicmp(entry->card_type, L"disk") == 0) {
+        format_rate(monitor->count > 0 ? monitor->disk_read[latest] : 0.0, first_rate, ARRAY_COUNT(first_rate));
+        format_rate(monitor->count > 0 ? monitor->disk_write[latest] : 0.0, second_rate, ARRAY_COUNT(second_rate));
+        swprintf(value_text, ARRAY_COUNT(value_text), L"Read %ls  |  Write %ls", first_rate, second_rate);
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Resource Monitor");
+        first = monitor->disk_read;
+        second = monitor->disk_write;
+    } else {
+        format_rate(monitor->count > 0 ? monitor->network_down[latest] : 0.0, first_rate, ARRAY_COUNT(first_rate));
+        format_rate(monitor->count > 0 ? monitor->network_up[latest] : 0.0, second_rate, ARRAY_COUNT(second_rate));
+        swprintf(value_text, ARRAY_COUNT(value_text), L"Down %ls  |  Up %ls", first_rate, second_rate);
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Resource Monitor");
+        first = monitor->network_down;
+        second = monitor->network_up;
+    }
+
+    draw_text_line(hdc, value_text, value_rect, app->font_small,
+                   ghosted ? app->colors.text_muted : app->colors.text_prim,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    draw_monitor_graph(hdc, app, graph_rect, first, second, monitor->count, fixed_max, ghosted);
+    draw_text_line(hdc, footer_text, footer_rect, app->font_small,
+                   ghosted ? app->colors.border : app->colors.text_muted,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
 static void paint_app(AppState *app, HDC hdc, RECT client) {
     HDC memdc = CreateCompatibleDC(hdc);
     HBITMAP membmp = CreateCompatibleBitmap(hdc, client.right, client.bottom);
@@ -1668,6 +2031,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         int title_left = card_rect.left + CARD_PAD;
         const wchar_t *description_text = entry->description;
         bool is_rss = entry->rss_url && entry->rss_url[0];
+        bool is_monitor = entry_is_monitor(entry);
         RssState *rss = is_rss ? find_rss_state(app, entry->rss_url) : NULL;
         int entry_category_index = find_category_index(app, entry_category_name(entry));
         HICON icon = get_entry_icon(app, entry);
@@ -1781,6 +2145,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         draw_text_line(memdc, entry->title, (RECT){title_left, card_rect.top + CARD_PAD, title_right, card_rect.top + CARD_PAD + title_h},
                        app->font_card_title, is_category_ghosted ? app->colors.text_muted : app->colors.text_prim,
                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (is_monitor) {
+            draw_monitor_content(memdc, app, entry, card_rect, title_h, is_category_ghosted);
+            SelectClipRgn(memdc, NULL);
+            continue;
+        }
         if (is_rss) {
             if (rss && rss->count > 0 && rss->current >= 0 && rss->current < rss->count) {
                 description_text = rss->titles[rss->current];
@@ -3821,6 +4190,7 @@ static void duplicate_entry_at(AppState *app, int index) {
     copy.working_directory = wcsdup_local(src->working_directory ? src->working_directory : L"");
     copy.script_file = wcsdup_local(src->script_file ? src->script_file : L"");
     copy.rss_url = wcsdup_local(src->rss_url ? src->rss_url : L"");
+    copy.card_type = wcsdup_local(src->card_type ? src->card_type : L"");
     copy.run_hidden = src->run_hidden;
     copy.keep_open = src->keep_open;
     copy.elevated = src->elevated;
@@ -3839,7 +4209,7 @@ static void duplicate_entry_at(AppState *app, int index) {
         }
     }
     if (!copy.category || !copy.title || !copy.description || !copy.command || !copy.arguments ||
-        !copy.working_directory || !copy.script_file || !copy.rss_url) {
+        !copy.working_directory || !copy.script_file || !copy.rss_url || !copy.card_type) {
         free_entry(&copy);
         show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
         return;
@@ -3905,6 +4275,25 @@ static void launch_card_at(AppState *app, HWND hwnd, int index) {
     Entry *entry;
     if (!app || index < 0 || index >= app->entries.count) return;
     entry = &app->entries.items[index];
+    if (entry_is_monitor(entry)) {
+        const wchar_t *target = monitor_launch_target(entry);
+        HINSTANCE result;
+        if (entry->confirm_before_launch) {
+            wchar_t message[320];
+            swprintf(message, ARRAY_COUNT(message), L"Launch \"%ls\"?", entry->title ? entry->title : L"");
+            if (!show_confirm_dialog(hwnd, &app->colors, L"Confirm Launch", message)) return;
+        }
+        app->hover_card = index;
+        app->flash_card = index;
+        KillTimer(hwnd, 1);
+        SetTimer(hwnd, 1, CARD_FLASH_MS, NULL);
+        InvalidateRect(hwnd, NULL, FALSE);
+        result = ShellExecuteW(hwnd, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+        if ((INT_PTR)result <= 32) {
+            show_error_box(L"LaunchBox Error", L"Failed to open the system monitor application.");
+        }
+        return;
+    }
     if (entry->rss_url && entry->rss_url[0]) {
         RssState *rss = find_rss_state(app, entry->rss_url);
         app->hover_card = index;
@@ -4221,6 +4610,13 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
+            if (wParam == MONITOR_TIMER_ID) {
+                if (app_has_monitor_cards(app)) {
+                    sample_monitor_state(app);
+                    invalidate_visible_monitor_cards(app);
+                }
+                return 0;
+            }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         case WM_APP_RSS_UPDATED: {
             RssFetchResult *result = (RssFetchResult *)lParam;
@@ -4371,6 +4767,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_DESTROY:
             KillTimer(hwnd, 1);
             KillTimer(hwnd, RSS_CYCLE_TIMER_ID);
+            KillTimer(hwnd, MONITOR_TIMER_ID);
             if (!IsIconic(hwnd) && !IsZoomed(hwnd)) {
                 save_window_size(app);
             }
@@ -4381,6 +4778,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             cleanup_fonts_brushes(app);
             free_icon_cache(app);
             free_rss_states(app);
+            cleanup_monitor_state(app);
             free(app->cards);
             free_categories(app);
             free_entries(&app->entries);
@@ -4576,6 +4974,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
 
     if (!load_entries(&g_app, g_app.config_path)) return 1;
     initialize_rss_states(&g_app);
+    initialize_monitor_state(&g_app);
     init_fonts_brushes(&g_app);
     recalc_layout(&g_app,
                   3 * CARD_W + 2 * GRID_GAP + MARGIN * 2,
@@ -4604,6 +5003,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     if (!g_app.hwnd) return 1;
 
     SetTimer(g_app.hwnd, RSS_CYCLE_TIMER_ID, RSS_CYCLE_MS, NULL);
+    SetTimer(g_app.hwnd, MONITOR_TIMER_ID, MONITOR_SAMPLE_MS, NULL);
     start_all_rss_fetches(&g_app);
 
     update_window_size_and_position(&g_app);

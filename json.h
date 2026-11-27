@@ -15,6 +15,7 @@ typedef struct {
     int script_count;
     wchar_t *script_file;
     wchar_t *rss_url;
+    wchar_t *card_type;
     bool run_hidden;
     bool keep_open;
     bool elevated;

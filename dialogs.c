@@ -857,10 +857,11 @@ enum {
     FORM_CHECK_BOX = 14,
     FORM_BTN_W = 90,
     FORM_BTN_H = 26,
-    FORM_FIELD_COUNT = 7,
+    FORM_FIELD_COUNT = 8,
     FORM_CHECK_COUNT = 4,
     FORM_RSS_URL_INDEX = 5,
-    FORM_CATEGORY_INDEX = 6,
+    FORM_CARD_TYPE_INDEX = 6,
+    FORM_CATEGORY_INDEX = 7,
 };
 
 enum {
@@ -975,6 +976,49 @@ static void entry_form_create_category_combo(HWND hwnd, EntryFormState *fs, int 
     SetWindowTextW(fs->field_edits[FORM_CATEGORY_INDEX], fs->field_values[FORM_CATEGORY_INDEX]);
 }
 
+static const wchar_t *const g_card_type_labels[] = {
+    L"Normal",
+    L"CPU Monitor",
+    L"Memory Monitor",
+    L"Disk Monitor",
+    L"Network Monitor"
+};
+
+static const wchar_t *const g_card_type_values[] = {
+    L"",
+    L"cpu",
+    L"memory",
+    L"disk",
+    L"network"
+};
+
+static bool entry_form_is_monitor_type(const wchar_t *card_type) {
+    return card_type &&
+           (_wcsicmp(card_type, L"cpu") == 0 ||
+            _wcsicmp(card_type, L"memory") == 0 ||
+            _wcsicmp(card_type, L"disk") == 0 ||
+            _wcsicmp(card_type, L"network") == 0);
+}
+
+static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
+    int i;
+    int selected = -1;
+    HWND combo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                  x, y, w, FORM_FIELD_H * 8,
+                                  hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
+    fs->field_edits[FORM_CARD_TYPE_INDEX] = combo;
+    SendMessageW(combo, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
+    for (i = 0; i < (int)ARRAYSIZE(g_card_type_labels); ++i) {
+        ComboBox_AddString(combo, g_card_type_labels[i]);
+        if (_wcsicmp(fs->field_values[FORM_CARD_TYPE_INDEX], g_card_type_values[i]) == 0) selected = i;
+    }
+    if (selected < 0 && fs->field_values[FORM_CARD_TYPE_INDEX][0]) {
+        selected = ComboBox_AddString(combo, fs->field_values[FORM_CARD_TYPE_INDEX]);
+    }
+    ComboBox_SetCurSel(combo, selected >= 0 ? selected : 0);
+}
+
 static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
     int y = FORM_PAD;
     int field_w = FORM_W - FORM_PAD - FORM_LABEL_W - FORM_PAD;
@@ -988,6 +1032,8 @@ static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
         SendMessageW(label, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
         if (i == FORM_CATEGORY_INDEX) {
             entry_form_create_category_combo(hwnd, fs, id, FORM_PAD + FORM_LABEL_W, y, field_w);
+        } else if (i == FORM_CARD_TYPE_INDEX) {
+            entry_form_create_card_type_combo(hwnd, fs, id, FORM_PAD + FORM_LABEL_W, y, field_w);
         } else {
             fs->field_edits[i] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", fs->field_values[i],
                                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
@@ -1127,7 +1173,16 @@ static void entry_form_update_button_hover(HWND hwnd, EntryFormState *fs, int x,
 static void entry_form_collect_values(EntryFormState *fs) {
     int i;
     for (i = 0; i < FORM_FIELD_COUNT; ++i) {
-        GetWindowTextW(fs->field_edits[i], fs->field_values[i], (int)ARRAYSIZE(fs->field_values[i]));
+        if (i == FORM_CARD_TYPE_INDEX) {
+            int selected = ComboBox_GetCurSel(fs->field_edits[i]);
+            if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_type_values)) {
+                wcscpy_s(fs->field_values[i], ARRAYSIZE(fs->field_values[i]), g_card_type_values[selected]);
+            } else {
+                GetWindowTextW(fs->field_edits[i], fs->field_values[i], (int)ARRAYSIZE(fs->field_values[i]));
+            }
+        } else {
+            GetWindowTextW(fs->field_edits[i], fs->field_values[i], (int)ARRAYSIZE(fs->field_values[i]));
+        }
     }
     {
         int len = GetWindowTextLengthW(fs->script_edit);
@@ -1327,6 +1382,11 @@ static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
     free(entry->arguments); entry->arguments = _wcsdup(fs->field_values[3]);
     free(entry->working_directory); entry->working_directory = _wcsdup(fs->field_values[4]);
     free(entry->rss_url); entry->rss_url = _wcsdup(fs->field_values[FORM_RSS_URL_INDEX]);
+    free(entry->card_type); entry->card_type = _wcsdup(fs->field_values[FORM_CARD_TYPE_INDEX]);
+    if (entry_form_is_monitor_type(entry->card_type)) {
+        free(entry->rss_url);
+        entry->rss_url = _wcsdup(L"");
+    }
     free(entry->category); entry->category = _wcsdup(fs->field_values[FORM_CATEGORY_INDEX]);
     entry->run_hidden = fs->check_values[0];
     entry->keep_open = fs->check_values[1];
@@ -1356,6 +1416,7 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     fs.field_labels[3] = L"Arguments:";
     fs.field_labels[4] = L"Working Dir:";
     fs.field_labels[FORM_RSS_URL_INDEX] = L"RSS Feed URL:";
+    fs.field_labels[FORM_CARD_TYPE_INDEX] = L"Card Type:";
     fs.field_labels[FORM_CATEGORY_INDEX] = L"Category:";
     wcsncpy_s(fs.field_values[0], ARRAYSIZE(fs.field_values[0]), entry->title ? entry->title : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[1], ARRAYSIZE(fs.field_values[1]), entry->description ? entry->description : L"", _TRUNCATE);
@@ -1364,6 +1425,8 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     wcsncpy_s(fs.field_values[4], ARRAYSIZE(fs.field_values[4]), entry->working_directory ? entry->working_directory : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[FORM_RSS_URL_INDEX], ARRAYSIZE(fs.field_values[FORM_RSS_URL_INDEX]),
               entry->rss_url ? entry->rss_url : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_CARD_TYPE_INDEX], ARRAYSIZE(fs.field_values[FORM_CARD_TYPE_INDEX]),
+              entry->card_type ? entry->card_type : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[FORM_CATEGORY_INDEX], ARRAYSIZE(fs.field_values[FORM_CATEGORY_INDEX]),
               entry->category ? entry->category : L"", _TRUNCATE);
     fs.script_value = entry_form_join_script((const wchar_t *const *)entry->script_lines, entry->script_count);

@@ -50,6 +50,7 @@ void free_entry(Entry *entry) {
     free(entry->script_lines);
     free(entry->script_file);
     free(entry->rss_url);
+    free(entry->card_type);
     memset(entry, 0, sizeof(*entry));
 }
 
@@ -421,6 +422,9 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
         } else if (strcmp(key, "rssUrl") == 0) {
             entry->rss_url = parse_json_string_w(p);
             ok = entry->rss_url != NULL;
+        } else if (strcmp(key, "cardType") == 0) {
+            entry->card_type = parse_json_string_w(p);
+            ok = entry->card_type != NULL;
         } else if (strcmp(key, "runHidden") == 0) {
             ok = parse_bool_value(p, &entry->run_hidden);
         } else if (strcmp(key, "keepOpen") == 0) {
@@ -449,8 +453,9 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
     if (!entry->working_directory) entry->working_directory = wcsdup_local(L"");
     if (!entry->script_file) entry->script_file = wcsdup_local(L"");
     if (!entry->rss_url) entry->rss_url = wcsdup_local(L"");
+    if (!entry->card_type) entry->card_type = wcsdup_local(L"");
     if (!(entry->category && entry->title && entry->description && entry->command && entry->arguments &&
-          entry->working_directory && entry->script_file && entry->rss_url)) return false;
+          entry->working_directory && entry->script_file && entry->rss_url && entry->card_type)) return false;
     return escape_drawtext_ampersands(&entry->category) &&
            escape_drawtext_ampersands(&entry->title);
 }
@@ -635,6 +640,8 @@ bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) 
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->script_file);
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"rssUrl\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->rss_url ? entry->rss_url : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"cardType\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->card_type ? entry->card_type : L"");
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"workingDirectory\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->working_directory);
         ok = ok && buf_append_str(&buf, &len, &cap, entry->run_hidden ? ",\r\n    \"runHidden\": true" : ",\r\n    \"runHidden\": false");
