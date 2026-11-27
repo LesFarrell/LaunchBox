@@ -1,5 +1,5 @@
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0601
 #endif
 #include <windows.h>
 #include <shellapi.h>
@@ -10,6 +10,9 @@
 #include <winhttp.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <objbase.h>
+#include <tlhelp32.h>
+#include <psapi.h>
 #include "json.h"
 #include "palette.h"
 #include "dialogs.h"
@@ -33,6 +36,8 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "pdh.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "psapi.lib")
 
 #define IDI_APP 101
 
@@ -41,6 +46,7 @@
 #define WM_APP_LAUNCH_STARTED (WM_APP + 1)
 #define WM_APP_LAUNCH_ENDED   (WM_APP + 2)
 #define WM_APP_RSS_UPDATED    (WM_APP + 3)
+#define WM_APP_WEBSITE_UPDATED (WM_APP + 4)
 
 #define RSS_MAX_ITEMS 20
 #define RSS_CYCLE_TIMER_ID 2
@@ -49,6 +55,7 @@
 #define MONITOR_TIMER_ID 3
 #define MONITOR_SAMPLE_MS 1000
 #define MONITOR_HISTORY 60
+#define WEBSITE_REFRESH_CYCLES 2
 
 typedef struct {
     wchar_t *title;
@@ -114,11 +121,46 @@ typedef struct {
     bool network_ready;
 } MonitorState;
 
+typedef struct {
+    wchar_t *url;
+    bool fetching;
+    bool checked;
+    bool online;
+    DWORD status_code;
+    ULONGLONG response_ms;
+    int cycles_since_refresh;
+    wchar_t status[160];
+} WebsiteState;
+
+typedef struct {
+    HWND hwnd;
+    wchar_t *url;
+} WebsiteRequest;
+
+typedef struct {
+    wchar_t *url;
+    bool online;
+    DWORD status_code;
+    ULONGLONG response_ms;
+    wchar_t error[160];
+} WebsiteResult;
+
+typedef struct {
+    wchar_t *target;
+    bool running;
+    bool cpu_ready;
+    DWORD process_count;
+    ULONGLONG working_set;
+    ULONGLONG previous_process_time;
+    ULONGLONG previous_sample_tick;
+    double cpu_percent;
+} ProcessState;
+
 enum {
     CARD_W = 280,
     CARD_W_MIN = 220,
     CARD_W_MAX = 360,
-    CARD_H_MIN = 122,
+    CARD_H_MIN = 150,
     CARD_H_MAX = 196,
     CARD_PAD = 12,
     GRID_GAP = 10,
@@ -233,6 +275,12 @@ typedef struct {
     int rss_feed_count;
     int rss_feed_capacity;
     MonitorState monitor;
+    WebsiteState *websites;
+    int website_count;
+    int website_capacity;
+    ProcessState *processes;
+    int process_count;
+    int process_capacity;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -262,6 +310,7 @@ static void recalc_layout(AppState *app, int client_w, int client_h);
 static uint32_t hash_wstr_ci(const wchar_t *text);
 static bool acquire_single_instance(AppState *app);
 static void activate_existing_instance(void);
+static bool ensure_unicode_ini_file(const wchar_t *path);
 static void save_window_size(const AppState *app);
 static void free_categories(AppState *app);
 static bool sync_categories(AppState *app);
@@ -271,6 +320,7 @@ static bool text_fits_rect(HDC hdc, const wchar_t *text, RECT rect, HFONT font, 
 static void trim_text_to_rect(HDC hdc, const wchar_t *src, wchar_t *dst, size_t dst_count, RECT rect, HFONT font, UINT format);
 static void handle_dropped_files(AppState *app, HDROP hdrop);
 static bool resolve_script_file_path(const AppState *app, const wchar_t *script_file, wchar_t *out, size_t out_count);
+static bool read_script_file_lines(const wchar_t *path, wchar_t ***out_lines, int *out_count);
 static void move_entry_to_category(AppState *app, int entry_index, const wchar_t *category_name);
 static void reorder_entry_within_category(AppState *app, int dragged_index, int target_index, bool insert_after);
 static int find_nearest_card_in_category(const AppState *app, const wchar_t *category_name, int exclude_index,
@@ -304,6 +354,13 @@ static void free_rss_state(RssState *rss);
 static void initialize_monitor_state(AppState *app);
 static void sample_monitor_state(AppState *app);
 static void cleanup_monitor_state(AppState *app);
+static WebsiteState *find_website_state(AppState *app, const wchar_t *url, bool create);
+static void start_website_fetch(AppState *app, WebsiteState *website);
+static void start_all_website_fetches(AppState *app);
+static void free_website_states(AppState *app);
+static ProcessState *find_process_state(AppState *app, const wchar_t *target, bool create);
+static void sample_process_states(AppState *app);
+static void free_process_states(AppState *app);
 
 static wchar_t *wcsdup_local(const wchar_t *src) {
     if (!src) return NULL;
@@ -683,6 +740,273 @@ static void start_all_rss_fetches(AppState *app) {
     for (i = 0; i < app->rss_feed_count; ++i) start_rss_fetch(app, &app->rss_feeds[i]);
 }
 
+static void free_website_result(WebsiteResult *result) {
+    if (!result) return;
+    free(result->url);
+    free(result);
+}
+
+static bool probe_website(const wchar_t *url, DWORD *status_code,
+                          ULONGLONG *response_ms, wchar_t *error, size_t error_count) {
+    URL_COMPONENTSW parts;
+    wchar_t host[256] = L"";
+    wchar_t path[2048] = L"";
+    wchar_t extra[1024] = L"";
+    wchar_t object_name[3072];
+    HINTERNET session = NULL;
+    HINTERNET connection = NULL;
+    HINTERNET request = NULL;
+    DWORD status = 0;
+    DWORD status_size = sizeof(status);
+    ULONGLONG started = GetTickCount64();
+    bool ok = false;
+
+    memset(&parts, 0, sizeof(parts));
+    parts.dwStructSize = sizeof(parts);
+    parts.lpszHostName = host;
+    parts.dwHostNameLength = ARRAY_COUNT(host);
+    parts.lpszUrlPath = path;
+    parts.dwUrlPathLength = ARRAY_COUNT(path);
+    parts.lpszExtraInfo = extra;
+    parts.dwExtraInfoLength = ARRAY_COUNT(extra);
+    if (!WinHttpCrackUrl(url, 0, 0, &parts) ||
+        (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS)) goto cleanup;
+    swprintf_s(object_name, ARRAY_COUNT(object_name), L"%ls%ls", path[0] ? path : L"/", extra);
+    session = WinHttpOpen(L"LaunchBox Website Monitor/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) goto cleanup;
+    WinHttpSetTimeouts(session, 5000, 5000, 5000, 10000);
+    connection = WinHttpConnect(session, host, parts.nPort, 0);
+    if (!connection) goto cleanup;
+    request = WinHttpOpenRequest(connection, L"GET", object_name, NULL, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                 parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+    if (!request ||
+        !WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(request, NULL) ||
+        !WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+                             WINHTTP_NO_HEADER_INDEX)) goto cleanup;
+    ok = status >= 200 && status < 400;
+
+cleanup:
+    if (status_code) *status_code = status;
+    if (response_ms) *response_ms = GetTickCount64() - started;
+    if (!ok && error && error_count > 0) {
+        wcscpy_s(error, error_count,
+                  status ? L"Website returned an error" : L"Website could not be reached");
+    }
+    if (request) WinHttpCloseHandle(request);
+    if (connection) WinHttpCloseHandle(connection);
+    if (session) WinHttpCloseHandle(session);
+    return ok;
+}
+
+static DWORD WINAPI website_fetch_thread_proc(LPVOID parameter) {
+    WebsiteRequest *request = (WebsiteRequest *)parameter;
+    WebsiteResult *result = (WebsiteResult *)calloc(1, sizeof(WebsiteResult));
+    if (result) {
+        result->url = wcsdup_local(request->url);
+        if (result->url) {
+            result->online = probe_website(request->url, &result->status_code,
+                                           &result->response_ms, result->error,
+                                           ARRAY_COUNT(result->error));
+            if (!PostMessageW(request->hwnd, WM_APP_WEBSITE_UPDATED, 0, (LPARAM)result)) {
+                free_website_result(result);
+            }
+        } else {
+            free_website_result(result);
+        }
+    }
+    free(request->url);
+    free(request);
+    return 0;
+}
+
+static WebsiteState *find_website_state(AppState *app, const wchar_t *url, bool create) {
+    int i;
+    WebsiteState *state;
+    if (!app || !url || !url[0]) return NULL;
+    for (i = 0; i < app->website_count; ++i) {
+        if (app->websites[i].url && _wcsicmp(app->websites[i].url, url) == 0) return &app->websites[i];
+    }
+    if (!create) return NULL;
+    if (app->website_count == app->website_capacity) {
+        int capacity = app->website_capacity == 0 ? 4 : app->website_capacity * 2;
+        WebsiteState *states = (WebsiteState *)realloc(app->websites,
+                                                        (size_t)capacity * sizeof(WebsiteState));
+        if (!states) return NULL;
+        app->websites = states;
+        app->website_capacity = capacity;
+    }
+    state = &app->websites[app->website_count];
+    memset(state, 0, sizeof(*state));
+    state->url = wcsdup_local(url);
+    if (!state->url) return NULL;
+    wcscpy_s(state->status, ARRAY_COUNT(state->status), L"Checking website...");
+    app->website_count++;
+    return state;
+}
+
+static void start_website_fetch(AppState *app, WebsiteState *website) {
+    WebsiteRequest *request;
+    HANDLE thread;
+    if (!app || !app->hwnd || !website || !website->url || website->fetching) return;
+    request = (WebsiteRequest *)calloc(1, sizeof(WebsiteRequest));
+    if (!request) return;
+    request->hwnd = app->hwnd;
+    request->url = wcsdup_local(website->url);
+    if (!request->url) {
+        free(request);
+        return;
+    }
+    website->fetching = true;
+    thread = CreateThread(NULL, 0, website_fetch_thread_proc, request, 0, NULL);
+    if (!thread) {
+        website->fetching = false;
+        wcscpy_s(website->status, ARRAY_COUNT(website->status), L"Unable to start website check");
+        free(request->url);
+        free(request);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+static void start_all_website_fetches(AppState *app) {
+    int i;
+    if (!app) return;
+    for (i = 0; i < app->entries.count; ++i) {
+        const Entry *entry = &app->entries.items[i];
+        if (entry->card_type && _wcsicmp(entry->card_type, L"website") == 0) {
+            WebsiteState *state = find_website_state(app, entry->command, true);
+            if (state && !state->checked && !state->fetching) start_website_fetch(app, state);
+        }
+    }
+}
+
+static void free_website_states(AppState *app) {
+    int i;
+    if (!app) return;
+    for (i = 0; i < app->website_count; ++i) free(app->websites[i].url);
+    free(app->websites);
+    app->websites = NULL;
+    app->website_count = 0;
+    app->website_capacity = 0;
+}
+
+static void process_target_name(const wchar_t *target, wchar_t *name, size_t name_count) {
+    const wchar_t *base = target ? PathFindFileNameW(target) : L"";
+    wchar_t *extension;
+    wcscpy_s(name, name_count, base);
+    extension = PathFindExtensionW(name);
+    if (extension && _wcsicmp(extension, L".exe") == 0) *extension = L'\0';
+}
+
+static ProcessState *find_process_state(AppState *app, const wchar_t *target, bool create) {
+    int i;
+    wchar_t name[MAX_PATH];
+    ProcessState *state;
+    process_target_name(target, name, ARRAY_COUNT(name));
+    if (!app || !name[0]) return NULL;
+    for (i = 0; i < app->process_count; ++i) {
+        if (app->processes[i].target && _wcsicmp(app->processes[i].target, name) == 0) {
+            return &app->processes[i];
+        }
+    }
+    if (!create) return NULL;
+    if (app->process_count == app->process_capacity) {
+        int capacity = app->process_capacity == 0 ? 4 : app->process_capacity * 2;
+        ProcessState *states = (ProcessState *)realloc(app->processes,
+                                                       (size_t)capacity * sizeof(ProcessState));
+        if (!states) return NULL;
+        app->processes = states;
+        app->process_capacity = capacity;
+    }
+    state = &app->processes[app->process_count];
+    memset(state, 0, sizeof(*state));
+    state->target = wcsdup_local(name);
+    if (!state->target) return NULL;
+    app->process_count++;
+    return state;
+}
+
+static void sample_process_state(AppState *app, ProcessState *state) {
+    HANDLE snapshot;
+    PROCESSENTRY32W process;
+    ULONGLONG process_time = 0;
+    ULONGLONG working_set = 0;
+    ULONGLONG now = GetTickCount64();
+    DWORD count = 0;
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        memset(&process, 0, sizeof(process));
+        process.dwSize = sizeof(process);
+        if (Process32FirstW(snapshot, &process)) {
+            do {
+                wchar_t name[MAX_PATH];
+                process_target_name(process.szExeFile, name, ARRAY_COUNT(name));
+                if (_wcsicmp(name, state->target) == 0) {
+                    HANDLE handle;
+                    count++;
+                    handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                                         FALSE, process.th32ProcessID);
+                    if (handle) {
+                        FILETIME created, exited, kernel, user;
+                        PROCESS_MEMORY_COUNTERS memory;
+                        if (GetProcessTimes(handle, &created, &exited, &kernel, &user)) {
+                            process_time += filetime_value(kernel) + filetime_value(user);
+                        }
+                        memset(&memory, 0, sizeof(memory));
+                        if (GetProcessMemoryInfo(handle, &memory, sizeof(memory))) {
+                            working_set += memory.WorkingSetSize;
+                        }
+                        CloseHandle(handle);
+                    }
+                }
+            } while (Process32NextW(snapshot, &process));
+        }
+        CloseHandle(snapshot);
+    }
+    if (count > 0 && state->cpu_ready && now > state->previous_sample_tick &&
+        process_time >= state->previous_process_time && app->monitor.logical_processors > 0) {
+        double elapsed_100ns = (double)(now - state->previous_sample_tick) * 10000.0;
+        state->cpu_percent = 100.0 * (double)(process_time - state->previous_process_time) /
+                             (elapsed_100ns * app->monitor.logical_processors);
+        if (state->cpu_percent > 100.0) state->cpu_percent = 100.0;
+    } else {
+        state->cpu_percent = 0.0;
+    }
+    state->running = count > 0;
+    state->process_count = count;
+    state->working_set = working_set;
+    state->previous_process_time = process_time;
+    state->previous_sample_tick = now;
+    state->cpu_ready = count > 0;
+}
+
+static void sample_process_states(AppState *app) {
+    int i;
+    if (!app) return;
+    for (i = 0; i < app->entries.count; ++i) {
+        const Entry *entry = &app->entries.items[i];
+        if (entry->card_type && _wcsicmp(entry->card_type, L"process") == 0) {
+            find_process_state(app, entry->command, true);
+        }
+    }
+    for (i = 0; i < app->process_count; ++i) sample_process_state(app, &app->processes[i]);
+}
+
+static void free_process_states(AppState *app) {
+    int i;
+    if (!app) return;
+    for (i = 0; i < app->process_count; ++i) free(app->processes[i].target);
+    free(app->processes);
+    app->processes = NULL;
+    app->process_count = 0;
+    app->process_capacity = 0;
+}
+
 static AppState *g_sort_app_ctx;
 
 static int compare_entry_index_by_order(const void *a, const void *b) {
@@ -796,20 +1120,30 @@ static bool entry_is_monitor(const Entry *entry) {
     return _wcsicmp(entry->card_type, L"cpu") == 0 ||
            _wcsicmp(entry->card_type, L"memory") == 0 ||
            _wcsicmp(entry->card_type, L"disk") == 0 ||
-           _wcsicmp(entry->card_type, L"network") == 0;
+           _wcsicmp(entry->card_type, L"network") == 0 ||
+           _wcsicmp(entry->card_type, L"status") == 0;
+}
+
+static bool entry_is_website(const Entry *entry) {
+    return entry && entry->card_type && _wcsicmp(entry->card_type, L"website") == 0;
+}
+
+static bool entry_is_process(const Entry *entry) {
+    return entry && entry->card_type && _wcsicmp(entry->card_type, L"process") == 0;
 }
 
 static const wchar_t *monitor_launch_target(const Entry *entry) {
     if (!entry_is_monitor(entry)) return NULL;
     if (_wcsicmp(entry->card_type, L"cpu") == 0 ||
-        _wcsicmp(entry->card_type, L"memory") == 0) return L"taskmgr.exe";
+        _wcsicmp(entry->card_type, L"memory") == 0 ||
+        _wcsicmp(entry->card_type, L"status") == 0) return L"taskmgr.exe";
     return L"resmon.exe";
 }
 
 static int calculate_card_height(AppState *app, HDC hdc, const Entry *entry) {
     (void)app;
     (void)hdc;
-    if (entry_is_monitor(entry)) return 150;
+    (void)entry;
     return CARD_H_MIN;
 }
 
@@ -824,7 +1158,7 @@ static int find_category_index(const AppState *app, const wchar_t *name) {
 static bool app_has_monitor_cards(const AppState *app) {
     int i;
     for (i = 0; i < app->entries.count; ++i) {
-        if (entry_is_monitor(&app->entries.items[i])) return true;
+        if (entry_is_monitor(&app->entries.items[i]) || entry_is_process(&app->entries.items[i])) return true;
     }
     return false;
 }
@@ -834,7 +1168,7 @@ static void invalidate_visible_monitor_cards(AppState *app) {
     for (i = 0; i < app->entries.count; ++i) {
         int category_index;
         RECT rect;
-        if (!entry_is_monitor(&app->entries.items[i])) continue;
+        if (!entry_is_monitor(&app->entries.items[i]) && !entry_is_process(&app->entries.items[i])) continue;
         category_index = find_category_index(app, entry_category_name(&app->entries.items[i]));
         if (category_index >= 0 && app->categories[category_index].collapsed) continue;
         rect = app->cards[i].rect;
@@ -1382,49 +1716,194 @@ static bool load_entries(AppState *app, const wchar_t *config_path) {
     return false;
 }
 
-static bool write_script_lines_to_file(const wchar_t *path, wchar_t *const *lines, int count, DWORD attrs) {
+static bool write_all_bytes(HANDLE file, const void *data, size_t size) {
+    const unsigned char *cursor = (const unsigned char *)data;
+    while (size > 0) {
+        DWORD chunk = size > MAXDWORD ? MAXDWORD : (DWORD)size;
+        DWORD written = 0;
+        if (!WriteFile(file, cursor, chunk, &written, NULL) || written == 0) return false;
+        cursor += written;
+        size -= written;
+    }
+    return true;
+}
+
+static bool ensure_unicode_ini_file(const wchar_t *path) {
+    static const unsigned char utf16le_bom[2] = { 0xFF, 0xFE };
+    HANDLE input = INVALID_HANDLE_VALUE;
+    HANDLE output = INVALID_HANDLE_VALUE;
+    LARGE_INTEGER file_size;
+    unsigned char *bytes = NULL;
+    wchar_t *wide = NULL;
+    wchar_t directory[MAX_PATH];
+    wchar_t temp_path[MAX_PATH];
+    DWORD read = 0;
+    size_t offset = 0;
+    int wide_count = 0;
+    bool use_utf8 = true;
+    bool ok = false;
+
+    input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (input == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+        output = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+        if (output == INVALID_HANDLE_VALUE) return false;
+        ok = write_all_bytes(output, utf16le_bom, sizeof(utf16le_bom)) &&
+             FlushFileBuffers(output);
+        if (!CloseHandle(output)) ok = false;
+        return ok;
+    }
+    if (!GetFileSizeEx(input, &file_size) || file_size.QuadPart < 0 ||
+        file_size.QuadPart > 1024 * 1024) goto cleanup;
+    bytes = (unsigned char *)malloc((size_t)file_size.QuadPart + 1);
+    if (!bytes) goto cleanup;
+    if (file_size.QuadPart > 0 &&
+        (!ReadFile(input, bytes, (DWORD)file_size.QuadPart, &read, NULL) ||
+         read != (DWORD)file_size.QuadPart)) goto cleanup;
+    CloseHandle(input);
+    input = INVALID_HANDLE_VALUE;
+    if (read >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        ok = true;
+        goto cleanup;
+    }
+    if (read >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) offset = 3;
+    if ((size_t)read > offset) {
+        wide_count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                         (const char *)bytes + offset,
+                                         (int)((size_t)read - offset), NULL, 0);
+        if (wide_count <= 0) {
+            wide_count = MultiByteToWideChar(CP_ACP, 0, (const char *)bytes,
+                                             (int)read, NULL, 0);
+            offset = 0;
+            use_utf8 = false;
+        }
+        if (wide_count <= 0) goto cleanup;
+        wide = (wchar_t *)malloc((size_t)wide_count * sizeof(wchar_t));
+        if (!wide) goto cleanup;
+        if (MultiByteToWideChar(use_utf8 ? CP_UTF8 : CP_ACP,
+                                use_utf8 ? MB_ERR_INVALID_CHARS : 0,
+                                (const char *)bytes + offset,
+                                (int)((size_t)read - offset), wide, wide_count) != wide_count) goto cleanup;
+    }
+    wcscpy_s(directory, ARRAY_COUNT(directory), path);
+    PathRemoveFileSpecW(directory);
+    if (!directory[0]) wcscpy_s(directory, ARRAY_COUNT(directory), L".");
+    if (!GetTempFileNameW(directory, L"lbx", 0, temp_path)) goto cleanup;
+    output = CreateFileW(temp_path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
+    if (output == INVALID_HANDLE_VALUE) {
+        DeleteFileW(temp_path);
+        goto cleanup;
+    }
+    ok = write_all_bytes(output, utf16le_bom, sizeof(utf16le_bom)) &&
+         (wide_count == 0 || write_all_bytes(output, wide,
+                                              (size_t)wide_count * sizeof(wchar_t))) &&
+         FlushFileBuffers(output);
+    if (!CloseHandle(output)) ok = false;
+    output = INVALID_HANDLE_VALUE;
+    if (ok) {
+        ok = MoveFileExW(temp_path, path,
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    }
+    if (!ok) DeleteFileW(temp_path);
+
+cleanup:
+    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
+    if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
+    free(bytes);
+    free(wide);
+    return ok;
+}
+
+static bool write_script_lines_to_handle(HANDLE file, wchar_t *const *lines, int count) {
     static const unsigned char utf8_bom[3] = { 0xEF, 0xBB, 0xBF };
-    HANDLE file;
     int i;
-    DWORD written;
-
-    file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, attrs, NULL);
-    if (file == INVALID_HANDLE_VALUE) return false;
-
-    WriteFile(file, utf8_bom, sizeof(utf8_bom), &written, NULL);
+    if (!write_all_bytes(file, utf8_bom, sizeof(utf8_bom))) return false;
     for (i = 0; i < count; ++i) {
         char *utf8_line;
         int utf8_len;
         const wchar_t *line = lines[i];
         int wlen = (int)wcslen(line);
-        utf8_len = WideCharToMultiByte(CP_UTF8, 0, line, wlen, NULL, 0, NULL, NULL);
+        utf8_len = wlen > 0
+            ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                  line, wlen, NULL, 0, NULL, NULL)
+            : 0;
+        if (wlen > 0 && utf8_len <= 0) return false;
         utf8_line = (char *)malloc((size_t)utf8_len + 2);
-        if (utf8_line) {
-            WideCharToMultiByte(CP_UTF8, 0, line, wlen, utf8_line, utf8_len, NULL, NULL);
-            utf8_line[utf8_len] = '\r';
-            utf8_line[utf8_len + 1] = '\n';
-            WriteFile(file, utf8_line, (DWORD)utf8_len + 2, &written, NULL);
+        if (!utf8_line) return false;
+        if (wlen > 0 && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                            line, wlen, utf8_line, utf8_len,
+                                            NULL, NULL) != utf8_len) {
             free(utf8_line);
+            return false;
         }
+        utf8_line[utf8_len] = '\r';
+        utf8_line[utf8_len + 1] = '\n';
+        if (!write_all_bytes(file, utf8_line, (size_t)utf8_len + 2)) {
+            free(utf8_line);
+            return false;
+        }
+        free(utf8_line);
     }
-    CloseHandle(file);
-    return true;
+    return FlushFileBuffers(file) != FALSE;
+}
+
+static bool write_script_lines_to_file(const wchar_t *path, wchar_t *const *lines, int count, DWORD attrs) {
+    wchar_t directory[MAX_PATH];
+    wchar_t temp_path[MAX_PATH];
+    HANDLE file;
+    bool ok;
+
+    wcscpy_s(directory, ARRAY_COUNT(directory), path);
+    PathRemoveFileSpecW(directory);
+    if (!directory[0]) wcscpy_s(directory, ARRAY_COUNT(directory), L".");
+    if (!GetTempFileNameW(directory, L"lbx", 0, temp_path)) return false;
+    file = CreateFileW(temp_path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, attrs, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DeleteFileW(temp_path);
+        return false;
+    }
+    ok = write_script_lines_to_handle(file, lines, count);
+    if (!CloseHandle(file)) ok = false;
+    if (ok) {
+        ok = MoveFileExW(temp_path, path,
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    }
+    if (!ok) DeleteFileW(temp_path);
+    return ok;
 }
 
 static wchar_t *write_script_temp_file(const Entry *entry) {
     wchar_t temp_dir[MAX_PATH];
     wchar_t temp_path[MAX_PATH];
+    wchar_t guid_text[40];
+    wchar_t *result;
+    HANDLE file;
+    bool ok;
+    GUID guid;
     if (!GetTempPathW(ARRAY_COUNT(temp_dir), temp_dir)) return NULL;
-    if (!GetTempFileNameW(temp_dir, L"lbx", 0, temp_path)) return NULL;
-    /* GetTempFileNameW already created an empty file at temp_path; replace it
-       with one that has a .ps1 extension so PowerShell recognizes the file type. */
-    DeleteFileW(temp_path);
-    wcscat_s(temp_path, ARRAY_COUNT(temp_path), L".ps1");
-
-    if (!write_script_lines_to_file(temp_path, entry->script_lines, entry->script_count, FILE_ATTRIBUTE_TEMPORARY)) {
+    if (CoCreateGuid(&guid) != S_OK ||
+        StringFromGUID2(&guid, guid_text, ARRAY_COUNT(guid_text)) <= 0) return NULL;
+    if (swprintf_s(temp_path, ARRAY_COUNT(temp_path), L"%lslbx-%ls.ps1",
+                   temp_dir, guid_text) < 0) return NULL;
+    file = CreateFileW(temp_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                       NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
         return NULL;
     }
-    return wcsdup_local(temp_path);
+    ok = write_script_lines_to_handle(file, entry->script_lines, entry->script_count);
+    result = ok ? wcsdup_local(temp_path) : NULL;
+    if (!CloseHandle(file)) {
+        free(result);
+        result = NULL;
+    }
+    if (!result) {
+        DeleteFileW(temp_path);
+        return NULL;
+    }
+    return result;
 }
 
 static wchar_t *build_powershell_arguments(const Entry *entry, const wchar_t *script_path) {
@@ -1434,6 +1913,162 @@ static wchar_t *build_powershell_arguments(const Entry *entry, const wchar_t *sc
     if (!args) return NULL;
     swprintf(args, need, L"%ls-ExecutionPolicy Bypass -File \"%ls\"", no_exit, script_path);
     return args;
+}
+
+static wchar_t *join_script_lines(wchar_t *const *lines, int count) {
+    size_t total = 1;
+    size_t offset = 0;
+    wchar_t *text;
+    int i;
+    for (i = 0; i < count; ++i) {
+        size_t length = wcslen(lines[i]);
+        if (length > SIZE_MAX - total - 2) return NULL;
+        total += length + 2;
+    }
+    text = (wchar_t *)calloc(total, sizeof(wchar_t));
+    if (!text) return NULL;
+    for (i = 0; i < count; ++i) {
+        size_t length = wcslen(lines[i]);
+        memcpy(text + offset, lines[i], length * sizeof(wchar_t));
+        offset += length;
+        text[offset++] = L'\r';
+        text[offset++] = L'\n';
+    }
+    return text;
+}
+
+static wchar_t *load_entry_script_text(const Entry *entry) {
+    wchar_t **loaded_lines = NULL;
+    int loaded_count = 0;
+    wchar_t *text;
+    int i;
+    if (entry->script_count > 0) {
+        return join_script_lines(entry->script_lines, entry->script_count);
+    }
+    if (entry->script_file && entry->script_file[0]) {
+        wchar_t full_path[MAX_PATH];
+        if (!resolve_script_file_path(&g_app, entry->script_file,
+                                      full_path, ARRAY_COUNT(full_path)) ||
+            !read_script_file_lines(full_path, &loaded_lines, &loaded_count)) return NULL;
+        text = join_script_lines(loaded_lines, loaded_count);
+        for (i = 0; i < loaded_count; ++i) free(loaded_lines[i]);
+        free(loaded_lines);
+        return text;
+    }
+    return NULL;
+}
+
+static HANDLE create_script_pipe(wchar_t *pipe_name, size_t pipe_name_count) {
+    GUID guid;
+    wchar_t guid_text[40];
+    wchar_t full_name[128];
+    if (CoCreateGuid(&guid) != S_OK ||
+        StringFromGUID2(&guid, guid_text, ARRAY_COUNT(guid_text)) <= 0) return INVALID_HANDLE_VALUE;
+    if (swprintf_s(pipe_name, pipe_name_count, L"lbx-%ls", guid_text) < 0 ||
+        swprintf_s(full_name, ARRAY_COUNT(full_name), L"\\\\.\\pipe\\%ls", pipe_name) < 0) {
+        return INVALID_HANDLE_VALUE;
+    }
+    return CreateNamedPipeW(full_name,
+                            PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                            1, 64 * 1024, 0, 15000, NULL);
+}
+
+static wchar_t *build_pipe_powershell_arguments(const Entry *entry, const wchar_t *pipe_name) {
+    static const wchar_t format[] =
+        L"%ls-NoProfile -ExecutionPolicy Bypass -Command \""
+        L"$p=[IO.Pipes.NamedPipeClientStream]::new('.','%ls',[IO.Pipes.PipeDirection]::In);"
+        L"$p.Connect(15000);$b=[IO.BinaryReader]::new($p);$n=$b.ReadInt32();$d=$b.ReadBytes($n);"
+        L"if($d.Length-ne$n){throw 'Incomplete LaunchBox script'};"
+        L"& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($d)))\"";
+    const wchar_t *no_exit = (!entry->run_hidden && entry->keep_open) ? L"-NoExit " : L"";
+    size_t needed = wcslen(format) + wcslen(no_exit) + wcslen(pipe_name) + 1;
+    wchar_t *args = (wchar_t *)calloc(needed, sizeof(wchar_t));
+    if (!args) return NULL;
+    if (swprintf_s(args, needed, format, no_exit, pipe_name) < 0) {
+        free(args);
+        return NULL;
+    }
+    return args;
+}
+
+static bool write_pipe_bytes(HANDLE pipe, const unsigned char *bytes, size_t length) {
+    while (length > 0) {
+        OVERLAPPED overlapped;
+        DWORD chunk = length > 64 * 1024 ? 64 * 1024 : (DWORD)length;
+        DWORD written = 0;
+        bool ok;
+        memset(&overlapped, 0, sizeof(overlapped));
+        overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!overlapped.hEvent) return false;
+        ok = WriteFile(pipe, bytes, chunk, &written, &overlapped) != FALSE;
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            ok = GetOverlappedResult(pipe, &overlapped, &written, TRUE) != FALSE;
+        }
+        CloseHandle(overlapped.hEvent);
+        if (!ok || written == 0) return false;
+        bytes += written;
+        length -= written;
+    }
+    return true;
+}
+
+static bool send_script_to_pipe(HANDLE pipe, HANDLE process, const wchar_t *script) {
+    OVERLAPPED connect;
+    HANDLE wait_handles[2];
+    DWORD wait_count = 1;
+    DWORD wait_result;
+    DWORD transferred = 0;
+    int utf8_length;
+    char *utf8 = NULL;
+    bool connected = false;
+    bool ok = false;
+
+    memset(&connect, 0, sizeof(connect));
+    connect.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!connect.hEvent) return false;
+    if (ConnectNamedPipe(pipe, &connect)) {
+        connected = true;
+    } else {
+        DWORD error = GetLastError();
+        if (error == ERROR_PIPE_CONNECTED) {
+            connected = true;
+        } else if (error != ERROR_IO_PENDING) {
+            CloseHandle(connect.hEvent);
+            return false;
+        }
+    }
+    if (!connected) {
+        wait_handles[0] = connect.hEvent;
+        if (process) wait_handles[wait_count++] = process;
+        wait_result = WaitForMultipleObjects(wait_count, wait_handles, FALSE, 15000);
+        if (wait_result != WAIT_OBJECT_0 ||
+            !GetOverlappedResult(pipe, &connect, &transferred, FALSE)) {
+            CancelIoEx(pipe, &connect);
+            CloseHandle(connect.hEvent);
+            return false;
+        }
+    }
+    CloseHandle(connect.hEvent);
+    utf8_length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, script, -1,
+                                      NULL, 0, NULL, NULL);
+    if (utf8_length <= 0) goto cleanup;
+    utf8 = (char *)malloc((size_t)utf8_length);
+    if (!utf8) goto cleanup;
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, script, -1,
+                            utf8, utf8_length, NULL, NULL) != utf8_length) goto cleanup;
+    {
+        uint32_t payload_length = (uint32_t)(utf8_length - 1);
+        ok = write_pipe_bytes(pipe, (const unsigned char *)&payload_length,
+                              sizeof(payload_length)) &&
+             write_pipe_bytes(pipe, (const unsigned char *)utf8, payload_length) &&
+             FlushFileBuffers(pipe);
+    }
+
+cleanup:
+    DisconnectNamedPipe(pipe);
+    free(utf8);
+    return ok;
 }
 
 static wchar_t *build_command_line(const Entry *entry) {
@@ -1452,6 +2087,20 @@ static wchar_t *build_command_line(const Entry *entry) {
 static bool file_exists_dir(const wchar_t *path) {
     DWORD attrs = GetFileAttributesW(path);
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool resolve_entry_working_directory(const Entry *entry, wchar_t *out, size_t out_count) {
+    wchar_t config_dir[MAX_PATH];
+    if (!entry->working_directory || !entry->working_directory[0]) return false;
+    if (!PathIsRelativeW(entry->working_directory)) {
+        if (wcscpy_s(out, out_count, entry->working_directory) != 0) return false;
+    } else {
+        wcscpy_s(config_dir, ARRAY_COUNT(config_dir), g_app.config_path);
+        PathRemoveFileSpecW(config_dir);
+        if (!config_dir[0]) wcscpy_s(config_dir, ARRAY_COUNT(config_dir), L".");
+        if (!PathCombineW(out, config_dir, entry->working_directory)) return false;
+    }
+    return file_exists_dir(out);
 }
 
 static BOOL shell_execute_entry(const Entry *entry, const wchar_t *file, const wchar_t *params,
@@ -1484,16 +2133,19 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
     PROCESS_INFORMATION pi;
     wchar_t *cmdline = NULL;
     wchar_t *script_path = NULL;
+    wchar_t *script_text = NULL;
     wchar_t *ps_args = NULL;
+    HANDLE script_pipe = INVALID_HANDLE_VALUE;
+    wchar_t pipe_name[64];
     DWORD creation_flags = entry->run_hidden ? (CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
                                              : (CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
     BOOL ok = FALSE;
     bool launch_cancelled = false;
     bool script_is_temp = false;
     bool have_script = entry->script_count > 0 || (entry->script_file && entry->script_file[0]);
-    const wchar_t *cwd = (entry->working_directory && entry->working_directory[0] && file_exists_dir(entry->working_directory))
-        ? entry->working_directory
-        : NULL;
+    wchar_t cwd_buffer[MAX_PATH];
+    const wchar_t *cwd = resolve_entry_working_directory(entry, cwd_buffer, ARRAY_COUNT(cwd_buffer))
+        ? cwd_buffer : NULL;
 
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
@@ -1515,17 +2167,26 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
     }
 
     if (have_script) {
-        if (entry->script_count > 0) {
-            script_path = write_script_temp_file(entry);
-            script_is_temp = true;
+        if (entry->elevated) {
+            script_text = load_entry_script_text(entry);
+            if (!script_text) goto cleanup;
+            script_pipe = create_script_pipe(pipe_name, ARRAY_COUNT(pipe_name));
+            if (script_pipe == INVALID_HANDLE_VALUE) goto cleanup;
+            ps_args = build_pipe_powershell_arguments(entry, pipe_name);
         } else {
-            wchar_t full_path[MAX_PATH];
-            if (resolve_script_file_path(&g_app, entry->script_file, full_path, ARRAY_COUNT(full_path))) {
-                script_path = wcsdup_local(full_path);
+            if (entry->script_count > 0) {
+                script_path = write_script_temp_file(entry);
+                script_is_temp = true;
+            } else {
+                wchar_t full_path[MAX_PATH];
+                if (resolve_script_file_path(&g_app, entry->script_file,
+                                             full_path, ARRAY_COUNT(full_path))) {
+                    script_path = wcsdup_local(full_path);
+                }
             }
+            if (!script_path) goto cleanup;
+            ps_args = build_powershell_arguments(entry, script_path);
         }
-        if (!script_path) goto cleanup;
-        ps_args = build_powershell_arguments(entry, script_path);
         if (!ps_args) goto cleanup;
     }
 
@@ -1533,6 +2194,9 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
         const wchar_t *file = have_script ? L"powershell.exe" : (entry->command ? entry->command : L"");
         const wchar_t *params = have_script ? ps_args : ((entry->arguments && entry->arguments[0]) ? entry->arguments : NULL);
         ok = shell_execute_entry(entry, file, params, cwd, &pi, &launch_cancelled);
+        if (ok && have_script && !send_script_to_pipe(script_pipe, pi.hProcess, script_text)) {
+            ok = FALSE;
+        }
     } else {
         if (have_script) {
             size_t need = wcslen(L"powershell.exe ") + wcslen(ps_args) + 4;
@@ -1558,6 +2222,7 @@ cleanup:
         show_error_box(L"LaunchBox Error", L"Failed to launch command.");
     }
     if (pi.hProcess) WaitForSingleObject(pi.hProcess, INFINITE);
+    if (script_pipe != INVALID_HANDLE_VALUE) CloseHandle(script_pipe);
     if (script_path && script_is_temp) DeleteFileW(script_path);
     if (pi.hProcess) CloseHandle(pi.hProcess);
     if (pi.hThread) CloseHandle(pi.hThread);
@@ -1577,6 +2242,7 @@ cleanup:
     }
     free(cmdline);
     free(script_path);
+    free(script_text);
     free(ps_args);
     free_launch_copy(entry);
     return 0;
@@ -1747,21 +2413,27 @@ static int draw_text_block_clipped(HDC hdc, const wchar_t *text, RECT rect, HFON
 
 static void trim_display_text(wchar_t *dst, size_t dst_count, const wchar_t *src, size_t max_chars, bool tail) {
     size_t len = wcslen(src);
-    if (len <= max_chars || dst_count == 0) {
-        wcsncpy(dst, src, dst_count - 1);
-        dst[dst_count - 1] = L'\0';
+    if (dst_count == 0) return;
+    if (len <= max_chars) {
+        wcsncpy_s(dst, dst_count, src, _TRUNCATE);
         return;
     }
     if (!tail) {
         size_t keep = max_chars > 1 ? max_chars - 1 : 0;
-        wcsncpy(dst, src, keep);
+        if (keep >= dst_count) keep = dst_count - 1;
+        wcsncpy_s(dst, dst_count, src, keep);
         dst[keep] = L'\0';
         wcscat_s(dst, dst_count, L"\x2026");
     } else {
         size_t keep = max_chars > 1 ? max_chars - 1 : 0;
+        if (dst_count < 2) {
+            dst[0] = L'\0';
+            return;
+        }
+        if (keep > dst_count - 2) keep = dst_count - 2;
         dst[0] = L'\x2026';
-        wcsncpy(dst + 1, src + (len - keep), dst_count - 2);
-        dst[dst_count - 1] = L'\0';
+        wcsncpy_s(dst + 1, dst_count - 1, src + (len - keep), keep);
+        dst[keep + 1] = L'\0';
     }
 }
 
@@ -1892,19 +2564,94 @@ static void draw_monitor_content(HDC hdc, const AppState *app, const Entry *entr
         wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Resource Monitor");
         first = monitor->disk_read;
         second = monitor->disk_write;
-    } else {
+    } else if (_wcsicmp(entry->card_type, L"network") == 0) {
         format_rate(monitor->count > 0 ? monitor->network_down[latest] : 0.0, first_rate, ARRAY_COUNT(first_rate));
         format_rate(monitor->count > 0 ? monitor->network_up[latest] : 0.0, second_rate, ARRAY_COUNT(second_rate));
         swprintf(value_text, ARRAY_COUNT(value_text), L"Down %ls  |  Up %ls", first_rate, second_rate);
         wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Resource Monitor");
         first = monitor->network_down;
         second = monitor->network_up;
+    } else {
+        ULONGLONG uptime_minutes = GetTickCount64() / 60000;
+        double current_cpu = monitor->count > 0 ? monitor->cpu[latest] : 0.0;
+        swprintf(value_text, ARRAY_COUNT(value_text), L"CPU %.0f%%  |  RAM %lu%%",
+                 current_cpu, (unsigned long)monitor->memory_load);
+        swprintf(footer_text, ARRAY_COUNT(footer_text), L"Uptime %llud %lluh  \x00B7  Click for Task Manager",
+                 uptime_minutes / (60 * 24), (uptime_minutes / 60) % 24);
+        first = monitor->cpu;
+        second = monitor->memory;
+        fixed_max = 100.0;
     }
 
     draw_text_line(hdc, value_text, value_rect, app->font_small,
                    ghosted ? app->colors.text_muted : app->colors.text_prim,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_monitor_graph(hdc, app, graph_rect, first, second, monitor->count, fixed_max, ghosted);
+    draw_text_line(hdc, footer_text, footer_rect, app->font_small,
+                   ghosted ? app->colors.border : app->colors.text_muted,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+static void draw_live_status_content(HDC hdc, AppState *app, const Entry *entry,
+                                     RECT card_rect, int title_h, bool ghosted) {
+    wchar_t value_text[256];
+    wchar_t detail_text[256];
+    wchar_t footer_text[256];
+    COLORREF value_color = app->colors.text_prim;
+    RECT value_rect = {card_rect.left + CARD_PAD, card_rect.top + CARD_PAD + title_h + 9,
+                       card_rect.right - CARD_PAD, card_rect.top + CARD_PAD + title_h + 31};
+    RECT detail_rect = {card_rect.left + CARD_PAD, value_rect.bottom + 8,
+                        card_rect.right - CARD_PAD, value_rect.bottom + 28};
+    RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 14,
+                        card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
+    if (entry_is_website(entry)) {
+        WebsiteState *website = find_website_state(app, entry->command, false);
+        if (!website || !website->checked) {
+            wcscpy_s(value_text, ARRAY_COUNT(value_text),
+                      website ? website->status : L"Waiting for website check...");
+            wcscpy_s(detail_text, ARRAY_COUNT(detail_text), entry->command ? entry->command : L"");
+        } else if (website->online) {
+            swprintf_s(value_text, ARRAY_COUNT(value_text), L"Online  \x00B7  %llums",
+                       website->response_ms);
+            swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"HTTP %lu  \x00B7  %ls",
+                       (unsigned long)website->status_code, entry->command ? entry->command : L"");
+            value_color = RGB(0x4A, 0xDE, 0x80);
+        } else {
+            wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Offline");
+            if (website->status_code) {
+                swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"%ls  \x00B7  HTTP %lu",
+                           website->status, (unsigned long)website->status_code);
+            } else {
+                wcscpy_s(detail_text, ARRAY_COUNT(detail_text), website->status);
+            }
+            value_color = RGB(0xF8, 0x71, 0x71);
+        }
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open website");
+    } else {
+        ProcessState *process = find_process_state(app, entry->command, false);
+        if (process && process->running) {
+            double memory_mb = (double)process->working_set / (1024.0 * 1024.0);
+            swprintf_s(value_text, ARRAY_COUNT(value_text), L"Running  \x00B7  CPU %.1f%%",
+                       process->cpu_percent);
+            swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"RAM %.1f MB  \x00B7  %lu process%ls",
+                       memory_mb, (unsigned long)process->process_count,
+                       process->process_count == 1 ? L"" : L"es");
+            wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to restart  \x00B7  right-click for controls");
+            value_color = RGB(0x4A, 0xDE, 0x80);
+        } else {
+            wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Not running");
+            swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"Target: %ls",
+                       entry->command ? entry->command : L"");
+            wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to start  \x00B7  right-click for controls");
+            value_color = RGB(0xF8, 0x71, 0x71);
+        }
+    }
+    draw_text_line(hdc, value_text, value_rect, app->font_card_title,
+                   ghosted ? app->colors.text_muted : value_color,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    draw_text_line(hdc, detail_text, detail_rect, app->font_small,
+                   ghosted ? app->colors.border : app->colors.text_prim,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_text_line(hdc, footer_text, footer_rect, app->font_small,
                    ghosted ? app->colors.border : app->colors.text_muted,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -2032,6 +2779,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         const wchar_t *description_text = entry->description;
         bool is_rss = entry->rss_url && entry->rss_url[0];
         bool is_monitor = entry_is_monitor(entry);
+        bool is_live_status = entry_is_website(entry) || entry_is_process(entry);
         RssState *rss = is_rss ? find_rss_state(app, entry->rss_url) : NULL;
         int entry_category_index = find_category_index(app, entry_category_name(entry));
         HICON icon = get_entry_icon(app, entry);
@@ -2147,6 +2895,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (is_monitor) {
             draw_monitor_content(memdc, app, entry, card_rect, title_h, is_category_ghosted);
+            SelectClipRgn(memdc, NULL);
+            continue;
+        }
+        if (is_live_status) {
+            draw_live_status_content(memdc, app, entry, card_rect, title_h, is_category_ghosted);
             SelectClipRgn(memdc, NULL);
             continue;
         }
@@ -4271,10 +5024,77 @@ static void show_category_context_menu(AppState *app, HWND hwnd, int category_in
     }
 }
 
+static bool stop_monitored_processes(const Entry *entry) {
+    HANDLE snapshot;
+    PROCESSENTRY32W process;
+    wchar_t target[MAX_PATH];
+    bool found = false;
+    bool stopped = true;
+    process_target_name(entry->command, target, ARRAY_COUNT(target));
+    if (!target[0]) return false;
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+    memset(&process, 0, sizeof(process));
+    process.dwSize = sizeof(process);
+    if (Process32FirstW(snapshot, &process)) {
+        do {
+            wchar_t name[MAX_PATH];
+            process_target_name(process.szExeFile, name, ARRAY_COUNT(name));
+            if (_wcsicmp(name, target) == 0) {
+                HANDLE handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, process.th32ProcessID);
+                found = true;
+                if (!handle || !TerminateProcess(handle, 0)) {
+                    stopped = false;
+                } else {
+                    WaitForSingleObject(handle, 5000);
+                }
+                if (handle) CloseHandle(handle);
+            }
+        } while (Process32NextW(snapshot, &process));
+    }
+    CloseHandle(snapshot);
+    return !found || stopped;
+}
+
+static void start_or_restart_process_card(AppState *app, HWND hwnd, int index) {
+    Entry *entry = &app->entries.items[index];
+    ProcessState *state = find_process_state(app, entry->command, true);
+    bool running = state && state->running;
+    if (!entry->command || !entry->command[0]) {
+        show_error_box(L"LaunchBox", L"Set the application executable in the card's Command field first.");
+        return;
+    }
+    if (running) {
+        wchar_t message[320];
+        swprintf_s(message, ARRAY_COUNT(message), L"Restart %ls?", entry->command);
+        if (!show_confirm_dialog(hwnd, &app->colors, L"Restart Application", message)) return;
+        if (!stop_monitored_processes(entry)) {
+            show_error_box(L"LaunchBox", L"The application could not be stopped. It may require administrator rights.");
+            return;
+        }
+    } else if (entry->confirm_before_launch) {
+        wchar_t message[320];
+        swprintf_s(message, ARRAY_COUNT(message), L"Start %ls?", entry->command);
+        if (!show_confirm_dialog(hwnd, &app->colors, L"Start Application", message)) return;
+    }
+    launch_entry_async(entry);
+    sample_process_state(app, state);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static void launch_card_at(AppState *app, HWND hwnd, int index) {
     Entry *entry;
     if (!app || index < 0 || index >= app->entries.count) return;
     entry = &app->entries.items[index];
+    if (entry_is_website(entry)) {
+        HINSTANCE result = ShellExecuteW(hwnd, L"open", entry->command, NULL, NULL, SW_SHOWNORMAL);
+        if ((INT_PTR)result <= 32) show_error_box(L"LaunchBox Error", L"Failed to open the monitored website.");
+        return;
+    }
+    if (entry_is_process(entry)) {
+        start_or_restart_process_card(app, hwnd, index);
+        return;
+    }
     if (entry_is_monitor(entry)) {
         const wchar_t *target = monitor_launch_target(entry);
         HINSTANCE result;
@@ -4442,8 +5262,24 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             int category = hit_test_category(app, x, y);
             if (card >= 0) {
                 POINT pt = { x, y };
-                const wchar_t *items[3] = { L"Edit", L"Duplicate", L"Delete" };
+                const wchar_t *items[4];
+                int item_count = 0;
+                int process_slot = -1;
+                int edit_slot;
+                int duplicate_slot;
+                int delete_slot;
                 int choice;
+                if (entry_is_process(&app->entries.items[card])) {
+                    ProcessState *state = find_process_state(app, app->entries.items[card].command, false);
+                    process_slot = item_count;
+                    items[item_count++] = (state && state->running) ? L"Restart Application" : L"Start Application";
+                }
+                edit_slot = item_count;
+                items[item_count++] = L"Edit";
+                duplicate_slot = item_count;
+                items[item_count++] = L"Duplicate";
+                delete_slot = item_count;
+                items[item_count++] = L"Delete";
                 /* Store the target separately from hover_card: opening the
                    popup moves the cursor off the card and onto the menu,
                    which triggers WM_MOUSELEAVE and resets hover_card to -1
@@ -4452,10 +5288,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 app->hover_card = card;
                 InvalidateRect(hwnd, NULL, FALSE);
                 ClientToScreen(hwnd, &pt);
-                choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, 3);
-                if (choice == 0) edit_entry_at(app, card);
-                else if (choice == 1) duplicate_entry_at(app, card);
-                else if (choice == 2) delete_entry_at(app, card);
+                choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, item_count);
+                if (process_slot >= 0 && choice == process_slot) start_or_restart_process_card(app, hwnd, card);
+                else if (choice == edit_slot) edit_entry_at(app, card);
+                else if (choice == duplicate_slot) duplicate_entry_at(app, card);
+                else if (choice == delete_slot) delete_entry_at(app, card);
             } else if (category >= 0) {
                 show_category_context_menu(app, hwnd, category, x, y);
             }
@@ -4607,12 +5444,22 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         start_rss_fetch(app, rss);
                     }
                 }
+                for (i = 0; i < app->website_count; ++i) {
+                    WebsiteState *website = &app->websites[i];
+                    website->cycles_since_refresh++;
+                    if (website->cycles_since_refresh >= WEBSITE_REFRESH_CYCLES) {
+                        website->cycles_since_refresh = 0;
+                        start_website_fetch(app, website);
+                    }
+                }
+                start_all_website_fetches(app);
                 InvalidateRect(hwnd, NULL, FALSE);
                 return 0;
             }
             if (wParam == MONITOR_TIMER_ID) {
                 if (app_has_monitor_cards(app)) {
                     sample_monitor_state(app);
+                    sample_process_states(app);
                     invalidate_visible_monitor_cards(app);
                 }
                 return 0;
@@ -4642,6 +5489,26 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 rss->cycles_since_refresh = 0;
             }
             free_rss_result(result);
+            InvalidateRect(hwnd, NULL, FALSE);
+        } return 0;
+        case WM_APP_WEBSITE_UPDATED: {
+            WebsiteResult *result = (WebsiteResult *)lParam;
+            WebsiteState *website = result ? find_website_state(app, result->url, false) : NULL;
+            if (website) {
+                website->fetching = false;
+                website->checked = true;
+                website->online = result->online;
+                website->status_code = result->status_code;
+                website->response_ms = result->response_ms;
+                website->cycles_since_refresh = 0;
+                if (result->online) {
+                    wcscpy_s(website->status, ARRAY_COUNT(website->status), L"Online");
+                } else {
+                    wcscpy_s(website->status, ARRAY_COUNT(website->status),
+                              result->error[0] ? result->error : L"Offline");
+                }
+            }
+            free_website_result(result);
             InvalidateRect(hwnd, NULL, FALSE);
         } return 0;
         case WM_APP_LAUNCH_STARTED: {
@@ -4778,6 +5645,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             cleanup_fonts_brushes(app);
             free_icon_cache(app);
             free_rss_states(app);
+            free_website_states(app);
+            free_process_states(app);
             cleanup_monitor_state(app);
             free(app->cards);
             free_categories(app);
@@ -4952,6 +5821,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
         return 0;
     }
     build_window_state_path(g_app.state_path, ARRAY_COUNT(g_app.state_path), g_app.exe_path);
+    if (!ensure_unicode_ini_file(g_app.state_path)) {
+        show_error_box(L"LaunchBox Error", L"Failed to prepare the window settings file.");
+        if (argv) LocalFree(argv);
+        return 1;
+    }
     if (argc > 1) {
         wcscpy_s(g_app.config_path, ARRAY_COUNT(g_app.config_path), argv[1]);
     } else {
@@ -4975,6 +5849,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     if (!load_entries(&g_app, g_app.config_path)) return 1;
     initialize_rss_states(&g_app);
     initialize_monitor_state(&g_app);
+    sample_process_states(&g_app);
     init_fonts_brushes(&g_app);
     recalc_layout(&g_app,
                   3 * CARD_W + 2 * GRID_GAP + MARGIN * 2,
@@ -5005,6 +5880,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     SetTimer(g_app.hwnd, RSS_CYCLE_TIMER_ID, RSS_CYCLE_MS, NULL);
     SetTimer(g_app.hwnd, MONITOR_TIMER_ID, MONITOR_SAMPLE_MS, NULL);
     start_all_rss_fetches(&g_app);
+    start_all_website_fetches(&g_app);
 
     update_window_size_and_position(&g_app);
     ShowWindow(g_app.hwnd, show_cmd ? show_cmd : SW_SHOWNORMAL);

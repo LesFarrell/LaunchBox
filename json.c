@@ -5,6 +5,8 @@
 #include <math.h>
 #include <stdio.h>
 
+#define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
 typedef struct {
     const char *cur;
 } JsonParser;
@@ -595,16 +597,50 @@ static bool buf_append_drawtext_json_string(char **buf, size_t *len, size_t *cap
     return ok;
 }
 
+static bool write_all(HANDLE file, const void *data, size_t data_len) {
+    const unsigned char *cursor = (const unsigned char *)data;
+    while (data_len > 0) {
+        DWORD chunk = data_len > MAXDWORD ? MAXDWORD : (DWORD)data_len;
+        DWORD written = 0;
+        if (!WriteFile(file, cursor, chunk, &written, NULL) || written == 0) return false;
+        cursor += written;
+        data_len -= written;
+    }
+    return true;
+}
+
 static bool write_file_utf8(const wchar_t *path, const char *data, size_t data_len) {
-    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    DWORD written = 0;
-    if (file == INVALID_HANDLE_VALUE) return false;
-    if (!WriteFile(file, data, (DWORD)data_len, &written, NULL) || written != (DWORD)data_len) {
-        CloseHandle(file);
+    wchar_t directory[MAX_PATH];
+    wchar_t temp_path[MAX_PATH];
+    wchar_t *slash;
+    HANDLE file;
+    bool ok;
+
+    if (wcscpy_s(directory, ARRAY_COUNT(directory), path) != 0) return false;
+    slash = wcsrchr(directory, L'\\');
+    if (!slash) slash = wcsrchr(directory, L'/');
+    if (slash) {
+        *slash = L'\0';
+        if (!directory[0]) wcscpy_s(directory, ARRAY_COUNT(directory), L"\\");
+    } else {
+        wcscpy_s(directory, ARRAY_COUNT(directory), L".");
+    }
+    if (!GetTempFileNameW(directory, L"lbx", 0, temp_path)) return false;
+
+    file = CreateFileW(temp_path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DeleteFileW(temp_path);
         return false;
     }
-    CloseHandle(file);
-    return true;
+    ok = write_all(file, data, data_len) && FlushFileBuffers(file);
+    if (!CloseHandle(file)) ok = false;
+    if (ok) {
+        ok = MoveFileExW(temp_path, path,
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    }
+    if (!ok) DeleteFileW(temp_path);
+    return ok;
 }
 
 bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) {

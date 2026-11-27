@@ -43,8 +43,11 @@ static char *read_file(const wchar_t *path) {
 int main(void) {
     const wchar_t *input_path = L"json_test_input.tmp";
     const wchar_t *output_path = L"json_test_output.tmp";
+    const wchar_t *protected_path = L"json_test_protected.tmp";
     EntryList entries = {0};
     char *saved = NULL;
+    char *preserved = NULL;
+    FILE *protected_file = NULL;
     int passed = 0;
     if (!write_fixture(input_path)) goto done;
     if (load_entries_from_file(input_path, &entries) != JSON_LOAD_OK || entries.count != 2) goto done;
@@ -58,13 +61,32 @@ int main(void) {
     saved = read_file(output_path);
     if (!saved || !strstr(saved, "Research & Development") ||
         !strstr(saved, "Already & Escaped") || strstr(saved, "Research && Development")) goto done;
+    if (_wfopen_s(&protected_file, protected_path, L"wb") != 0 || !protected_file) goto done;
+    if (fwrite("preserve", 1, 8, protected_file) != 8) {
+        fclose(protected_file);
+        protected_file = NULL;
+        goto done;
+    }
+    if (fclose(protected_file) != 0) {
+        protected_file = NULL;
+        goto done;
+    }
+    protected_file = NULL;
+    if (!SetFileAttributesW(protected_path, FILE_ATTRIBUTE_READONLY)) goto done;
+    if (save_entries_to_file(protected_path, &entries)) goto done;
+    preserved = read_file(protected_path);
+    if (!preserved || strcmp(preserved, "preserve") != 0) goto done;
     passed = 1;
 
 done:
+    if (protected_file) fclose(protected_file);
     free(saved);
+    free(preserved);
     free_entries(&entries);
     _wremove(input_path);
     _wremove(output_path);
+    SetFileAttributesW(protected_path, FILE_ATTRIBUTE_NORMAL);
+    _wremove(protected_path);
     if (!passed) {
         fputs("JSON parser tests failed\n", stderr);
         return 1;

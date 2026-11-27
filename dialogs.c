@@ -853,6 +853,7 @@ enum {
     FORM_ROW_GAP = 6,
     FORM_PAD = 16,
     FORM_SCRIPT_H = 110,
+    FORM_HELP_H = 34,
     FORM_CHECK_H = 20,
     FORM_CHECK_BOX = 14,
     FORM_BTN_W = 90,
@@ -876,11 +877,13 @@ typedef struct {
     const Palette *colors;
     Entry *entry;
     const wchar_t *field_labels[FORM_FIELD_COUNT];
+    HWND field_label_windows[FORM_FIELD_COUNT];
     HWND field_edits[FORM_FIELD_COUNT];
     wchar_t field_values[FORM_FIELD_COUNT][512];
     const wchar_t *const *category_names;
     int category_count;
     HWND script_edit;
+    HWND type_help;
     wchar_t *script_value;
     const wchar_t *check_labels[FORM_CHECK_COUNT];
     HWND checks[FORM_CHECK_COUNT];
@@ -946,6 +949,7 @@ static wchar_t *entry_form_join_script(const wchar_t *const *lines, int count) {
 static int entry_form_content_height(void) {
     int h = FORM_PAD;
     h += FORM_FIELD_COUNT * (FORM_FIELD_H + FORM_ROW_GAP);
+    h += FORM_HELP_H + FORM_ROW_GAP;
     h += FORM_SCRIPT_H + FORM_ROW_GAP;
     h += FORM_CHECK_COUNT * (FORM_CHECK_H + FORM_ROW_GAP);
     h += FORM_BTN_H + FORM_PAD;
@@ -981,7 +985,10 @@ static const wchar_t *const g_card_type_labels[] = {
     L"CPU Monitor",
     L"Memory Monitor",
     L"Disk Monitor",
-    L"Network Monitor"
+    L"Network Monitor",
+    L"Website Monitor",
+    L"Application Monitor",
+    L"General Status"
 };
 
 static const wchar_t *const g_card_type_values[] = {
@@ -989,7 +996,10 @@ static const wchar_t *const g_card_type_values[] = {
     L"cpu",
     L"memory",
     L"disk",
-    L"network"
+    L"network",
+    L"website",
+    L"process",
+    L"status"
 };
 
 static bool entry_form_is_monitor_type(const wchar_t *card_type) {
@@ -997,7 +1007,10 @@ static bool entry_form_is_monitor_type(const wchar_t *card_type) {
            (_wcsicmp(card_type, L"cpu") == 0 ||
             _wcsicmp(card_type, L"memory") == 0 ||
             _wcsicmp(card_type, L"disk") == 0 ||
-            _wcsicmp(card_type, L"network") == 0);
+           _wcsicmp(card_type, L"network") == 0 ||
+           _wcsicmp(card_type, L"website") == 0 ||
+           _wcsicmp(card_type, L"process") == 0 ||
+           _wcsicmp(card_type, L"status") == 0);
 }
 
 static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
@@ -1019,6 +1032,33 @@ static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int
     ComboBox_SetCurSel(combo, selected >= 0 ? selected : 0);
 }
 
+static const wchar_t *entry_form_selected_card_type(const EntryFormState *fs) {
+    int selected = ComboBox_GetCurSel(fs->field_edits[FORM_CARD_TYPE_INDEX]);
+    if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_type_values)) {
+        return g_card_type_values[selected];
+    }
+    return L"";
+}
+
+static void entry_form_update_type_help(EntryFormState *fs) {
+    const wchar_t *type = entry_form_selected_card_type(fs);
+    const wchar_t *command_label = L"Command:";
+    const wchar_t *help = L"Normal card: Command is the executable, document, or URI to launch.";
+    if (_wcsicmp(type, L"website") == 0) {
+        command_label = L"Website URL:";
+        help = L"Enter a full HTTP(S) URL. The card checks it every 60 seconds; click opens it.";
+    } else if (_wcsicmp(type, L"process") == 0) {
+        command_label = L"Application:";
+        help = L"Enter an executable name or full path. Click or right-click to start/restart it.";
+    } else if (_wcsicmp(type, L"status") == 0) {
+        help = L"Displays combined CPU, RAM, and uptime. Command is opened when the card is clicked.";
+    } else if (type[0]) {
+        help = L"Built-in live card. Command controls the application opened when the card is clicked.";
+    }
+    if (fs->field_label_windows[2]) SetWindowTextW(fs->field_label_windows[2], command_label);
+    if (fs->type_help) SetWindowTextW(fs->type_help, help);
+}
+
 static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
     int y = FORM_PAD;
     int field_w = FORM_W - FORM_PAD - FORM_LABEL_W - FORM_PAD;
@@ -1029,6 +1069,7 @@ static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
         HWND label = CreateWindowExW(0, L"STATIC", fs->field_labels[i],
                                       WS_CHILD | WS_VISIBLE,
                                       FORM_PAD, y + 3, FORM_LABEL_W, FORM_FIELD_H, hwnd, NULL, NULL, NULL);
+        fs->field_label_windows[i] = label;
         SendMessageW(label, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
         if (i == FORM_CATEGORY_INDEX) {
             entry_form_create_category_combo(hwnd, fs, id, FORM_PAD + FORM_LABEL_W, y, field_w);
@@ -1043,6 +1084,14 @@ static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
         }
         y += FORM_FIELD_H + FORM_ROW_GAP;
     }
+
+    fs->type_help = CreateWindowExW(0, L"STATIC", L"",
+                                     WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                     FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_HELP_H,
+                                     hwnd, NULL, NULL, NULL);
+    SendMessageW(fs->type_help, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
+    entry_form_update_type_help(fs);
+    y += FORM_HELP_H + FORM_ROW_GAP;
 
     fs->script_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", fs->script_value ? fs->script_value : L"",
                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
@@ -1197,6 +1246,11 @@ static void entry_form_collect_values(EntryFormState *fs) {
 static LRESULT entry_form_handle_command(HWND hwnd, EntryFormState *fs, WPARAM wParam) {
     int id = LOWORD(wParam);
     int check_index = entry_form_check_index_from_id(id);
+
+    if (id == IDC_FORM_FIELD_BASE + FORM_CARD_TYPE_INDEX && HIWORD(wParam) == CBN_SELCHANGE) {
+        entry_form_update_type_help(fs);
+        return 0;
+    }
 
     if (id == IDC_FORM_SAVE) {
         entry_form_collect_values(fs);
