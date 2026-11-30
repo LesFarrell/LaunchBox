@@ -988,7 +988,13 @@ static const wchar_t *const g_card_type_labels[] = {
     L"Network Monitor",
     L"Website Monitor",
     L"Application Monitor",
-    L"General Status"
+    L"General Status",
+    L"Ping Monitor",
+    L"GPU Monitor",
+    L"Battery Status",
+    L"Wi-Fi Status",
+    L"Storage Free",
+    L"Event Log Summary"
 };
 
 static const wchar_t *const g_card_type_values[] = {
@@ -999,7 +1005,13 @@ static const wchar_t *const g_card_type_values[] = {
     L"network",
     L"website",
     L"process",
-    L"status"
+    L"status",
+    L"ping",
+    L"gpu",
+    L"battery",
+    L"wifi",
+    L"storage",
+    L"events"
 };
 
 static bool entry_form_is_monitor_type(const wchar_t *card_type) {
@@ -1010,7 +1022,13 @@ static bool entry_form_is_monitor_type(const wchar_t *card_type) {
            _wcsicmp(card_type, L"network") == 0 ||
            _wcsicmp(card_type, L"website") == 0 ||
            _wcsicmp(card_type, L"process") == 0 ||
-           _wcsicmp(card_type, L"status") == 0);
+           _wcsicmp(card_type, L"status") == 0 ||
+           _wcsicmp(card_type, L"ping") == 0 ||
+           _wcsicmp(card_type, L"gpu") == 0 ||
+           _wcsicmp(card_type, L"battery") == 0 ||
+           _wcsicmp(card_type, L"wifi") == 0 ||
+           _wcsicmp(card_type, L"storage") == 0 ||
+           _wcsicmp(card_type, L"events") == 0);
 }
 
 static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
@@ -1018,7 +1036,7 @@ static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int
     int selected = -1;
     HWND combo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-                                  x, y, w, FORM_FIELD_H * 8,
+                                  x, y, w, FORM_FIELD_H * 12,
                                   hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
     fs->field_edits[FORM_CARD_TYPE_INDEX] = combo;
     SendMessageW(combo, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
@@ -1052,6 +1070,21 @@ static void entry_form_update_type_help(EntryFormState *fs) {
         help = L"Enter an executable name or full path. Click or right-click to start/restart it.";
     } else if (_wcsicmp(type, L"status") == 0) {
         help = L"Displays combined CPU, RAM, and uptime. Command is opened when the card is clicked.";
+    } else if (_wcsicmp(type, L"ping") == 0) {
+        command_label = L"Host or IP:";
+        help = L"Pings a host every 30 seconds. Click refreshes it immediately.";
+    } else if (_wcsicmp(type, L"storage") == 0) {
+        command_label = L"Drive or path:";
+        help = L"Displays free and used capacity. Click opens the configured location.";
+    } else if (_wcsicmp(type, L"events") == 0) {
+        command_label = L"Event channel:";
+        help = L"Shows errors and warnings from the last 24 hours; for example, System or Application.";
+    } else if (_wcsicmp(type, L"gpu") == 0) {
+        help = L"Displays GPU activity and dedicated memory usage. Click opens Task Manager.";
+    } else if (_wcsicmp(type, L"battery") == 0) {
+        help = L"Displays charge, power source, and estimated runtime. Click opens power settings.";
+    } else if (_wcsicmp(type, L"wifi") == 0) {
+        help = L"Displays the connected network, signal quality, and link rates. Click opens Wi-Fi settings.";
     } else if (type[0]) {
         help = L"Built-in live card. Command controls the application opened when the card is clicked.";
     }

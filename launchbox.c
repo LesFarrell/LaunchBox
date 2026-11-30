@@ -1,6 +1,7 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
+#include <winsock2.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
@@ -13,6 +14,11 @@
 #include <objbase.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <icmpapi.h>
+#include <wlanapi.h>
+#include <winevt.h>
 #include "json.h"
 #include "palette.h"
 #include "dialogs.h"
@@ -38,6 +44,10 @@
 #pragma comment(lib, "pdh.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "wlanapi.lib")
+#pragma comment(lib, "wevtapi.lib")
 
 #define IDI_APP 101
 
@@ -47,6 +57,7 @@
 #define WM_APP_LAUNCH_ENDED   (WM_APP + 2)
 #define WM_APP_RSS_UPDATED    (WM_APP + 3)
 #define WM_APP_WEBSITE_UPDATED (WM_APP + 4)
+#define WM_APP_LIVE_CARD_UPDATED (WM_APP + 5)
 
 #define RSS_MAX_ITEMS 20
 #define RSS_CYCLE_TIMER_ID 2
@@ -56,6 +67,11 @@
 #define MONITOR_SAMPLE_MS 1000
 #define MONITOR_HISTORY 60
 #define WEBSITE_REFRESH_CYCLES 2
+#define CARD_DRAG_SCROLL_TIMER_ID 4
+#define CARD_DRAG_SCROLL_MS 30
+#define CARD_DRAG_SCROLL_EDGE 48
+#define CARD_DRAG_SCROLL_MIN_STEP 4
+#define CARD_DRAG_SCROLL_MAX_STEP 24
 
 typedef struct {
     wchar_t *title;
@@ -103,6 +119,7 @@ typedef struct {
     double disk_write[MONITOR_HISTORY];
     double network_down[MONITOR_HISTORY];
     double network_up[MONITOR_HISTORY];
+    double gpu[MONITOR_HISTORY];
     int count;
     ULONGLONG previous_idle;
     ULONGLONG previous_kernel;
@@ -117,8 +134,13 @@ typedef struct {
     PDH_HCOUNTER disk_write_counter;
     PDH_HCOUNTER network_down_counter;
     PDH_HCOUNTER network_up_counter;
+    PDH_HCOUNTER gpu_counter;
+    PDH_HCOUNTER gpu_memory_counter;
     bool disk_ready;
     bool network_ready;
+    bool gpu_ready;
+    bool gpu_memory_ready;
+    ULONGLONG gpu_memory_used;
 } MonitorState;
 
 typedef struct {
@@ -155,6 +177,31 @@ typedef struct {
     ULONGLONG previous_sample_tick;
     double cpu_percent;
 } ProcessState;
+
+typedef struct {
+    wchar_t *type;
+    wchar_t *target;
+    bool ready;
+    bool ok;
+    bool fetching;
+    int cycles_since_refresh;
+    wchar_t value[192];
+    wchar_t detail[256];
+} LiveCardState;
+
+typedef struct {
+    HWND hwnd;
+    wchar_t *type;
+    wchar_t *target;
+} LiveCardRequest;
+
+typedef struct {
+    wchar_t *type;
+    wchar_t *target;
+    bool ok;
+    wchar_t value[192];
+    wchar_t detail[256];
+} LiveCardResult;
 
 enum {
     CARD_W = 280,
@@ -281,6 +328,9 @@ typedef struct {
     ProcessState *processes;
     int process_count;
     int process_capacity;
+    LiveCardState *live_cards;
+    int live_card_count;
+    int live_card_capacity;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -361,6 +411,10 @@ static void free_website_states(AppState *app);
 static ProcessState *find_process_state(AppState *app, const wchar_t *target, bool create);
 static void sample_process_states(AppState *app);
 static void free_process_states(AppState *app);
+static LiveCardState *find_live_card_state(AppState *app, const wchar_t *type,
+                                           const wchar_t *target, bool create);
+static void sample_live_card_states(AppState *app);
+static void free_live_card_states(AppState *app);
 
 static wchar_t *wcsdup_local(const wchar_t *src) {
     if (!src) return NULL;
@@ -446,9 +500,37 @@ static bool pdh_array_sum(PDH_HCOUNTER counter, double *value) {
     return true;
 }
 
+static bool pdh_array_max(PDH_HCOUNTER counter, double *value) {
+    DWORD size = 0;
+    DWORD count = 0;
+    PDH_FMT_COUNTERVALUE_ITEM_W *items = NULL;
+    PDH_STATUS status;
+    DWORD i;
+    double maximum = 0.0;
+    status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, NULL);
+    if (status != PDH_MORE_DATA || size == 0) return false;
+    items = (PDH_FMT_COUNTERVALUE_ITEM_W *)malloc(size);
+    if (!items) return false;
+    status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, items);
+    if (status != ERROR_SUCCESS) {
+        free(items);
+        return false;
+    }
+    for (i = 0; i < count; ++i) {
+        if ((items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA ||
+             items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA) &&
+            items[i].FmtValue.doubleValue > maximum) {
+            maximum = items[i].FmtValue.doubleValue;
+        }
+    }
+    free(items);
+    *value = maximum;
+    return true;
+}
+
 static void monitor_push(MonitorState *monitor, double cpu, double memory,
                          double disk_read, double disk_write,
-                         double network_down, double network_up) {
+                         double network_down, double network_up, double gpu) {
     int index;
     if (monitor->count == MONITOR_HISTORY) {
         memmove(monitor->cpu, monitor->cpu + 1, sizeof(monitor->cpu) - sizeof(monitor->cpu[0]));
@@ -457,6 +539,7 @@ static void monitor_push(MonitorState *monitor, double cpu, double memory,
         memmove(monitor->disk_write, monitor->disk_write + 1, sizeof(monitor->disk_write) - sizeof(monitor->disk_write[0]));
         memmove(monitor->network_down, monitor->network_down + 1, sizeof(monitor->network_down) - sizeof(monitor->network_down[0]));
         memmove(monitor->network_up, monitor->network_up + 1, sizeof(monitor->network_up) - sizeof(monitor->network_up[0]));
+        memmove(monitor->gpu, monitor->gpu + 1, sizeof(monitor->gpu) - sizeof(monitor->gpu[0]));
         index = MONITOR_HISTORY - 1;
     } else {
         index = monitor->count++;
@@ -467,6 +550,7 @@ static void monitor_push(MonitorState *monitor, double cpu, double memory,
     monitor->disk_write[index] = disk_write;
     monitor->network_down[index] = network_down;
     monitor->network_up[index] = network_up;
+    monitor->gpu[index] = gpu;
 }
 
 static void sample_monitor_state(AppState *app) {
@@ -484,6 +568,8 @@ static void sample_monitor_state(AppState *app) {
     double disk_write = 0.0;
     double network_down = 0.0;
     double network_up = 0.0;
+    double gpu = 0.0;
+    double gpu_memory = 0.0;
 
     if (GetSystemTimes(&idle_time, &kernel_time, &user_time)) {
         idle = filetime_value(idle_time);
@@ -520,9 +606,17 @@ static void sample_monitor_state(AppState *app) {
             pdh_array_sum(monitor->network_down_counter, &network_down);
             pdh_array_sum(monitor->network_up_counter, &network_up);
         }
+        if (monitor->gpu_ready) {
+            pdh_array_max(monitor->gpu_counter, &gpu);
+        }
+        if (monitor->gpu_memory_ready) {
+            pdh_array_sum(monitor->gpu_memory_counter, &gpu_memory);
+            monitor->gpu_memory_used = gpu_memory > 0.0 ? (ULONGLONG)gpu_memory : 0;
+        }
+        if (gpu > 100.0) gpu = 100.0;
     }
 
-    monitor_push(monitor, cpu, memory_percent, disk_read, disk_write, network_down, network_up);
+    monitor_push(monitor, cpu, memory_percent, disk_read, disk_write, network_down, network_up, gpu);
 }
 
 static void initialize_monitor_state(AppState *app) {
@@ -531,6 +625,8 @@ static void initialize_monitor_state(AppState *app) {
     bool disk_write_added = false;
     bool network_down_added = false;
     bool network_up_added = false;
+    bool gpu_added = false;
+    bool gpu_memory_added = false;
     memset(monitor, 0, sizeof(*monitor));
     monitor->logical_processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     if (PdhOpenQueryW(NULL, 0, &monitor->disk_query) == ERROR_SUCCESS) {
@@ -546,9 +642,18 @@ static void initialize_monitor_state(AppState *app) {
         network_up_added = PdhAddEnglishCounterW(monitor->disk_query,
                                                   L"\\Network Interface(*)\\Bytes Sent/sec", 0,
                                                   &monitor->network_up_counter) == ERROR_SUCCESS;
+        gpu_added = PdhAddEnglishCounterW(monitor->disk_query,
+                                           L"\\GPU Engine(*)\\Utilization Percentage", 0,
+                                           &monitor->gpu_counter) == ERROR_SUCCESS;
+        gpu_memory_added = PdhAddEnglishCounterW(monitor->disk_query,
+                                                  L"\\GPU Process Memory(*)\\Dedicated Usage", 0,
+                                                  &monitor->gpu_memory_counter) == ERROR_SUCCESS;
         monitor->disk_ready = disk_read_added && disk_write_added;
         monitor->network_ready = network_down_added && network_up_added;
-        if ((monitor->disk_ready || monitor->network_ready) &&
+        monitor->gpu_ready = gpu_added;
+        monitor->gpu_memory_ready = gpu_memory_added;
+        if ((monitor->disk_ready || monitor->network_ready || monitor->gpu_ready ||
+             monitor->gpu_memory_ready) &&
             PdhCollectQueryData(monitor->disk_query) == ERROR_SUCCESS) {
             sample_monitor_state(app);
             return;
@@ -1007,6 +1112,364 @@ static void free_process_states(AppState *app) {
     app->process_capacity = 0;
 }
 
+static bool is_live_card_type(const wchar_t *type) {
+    return type && (_wcsicmp(type, L"ping") == 0 ||
+                    _wcsicmp(type, L"battery") == 0 ||
+                    _wcsicmp(type, L"wifi") == 0 ||
+                    _wcsicmp(type, L"storage") == 0 ||
+                    _wcsicmp(type, L"events") == 0);
+}
+
+static LiveCardState *find_live_card_state(AppState *app, const wchar_t *type,
+                                           const wchar_t *target, bool create) {
+    int i;
+    LiveCardState *state;
+    if (!app || !is_live_card_type(type)) return NULL;
+    if (!target) target = L"";
+    for (i = 0; i < app->live_card_count; ++i) {
+        state = &app->live_cards[i];
+        if (_wcsicmp(state->type, type) == 0 && _wcsicmp(state->target, target) == 0) return state;
+    }
+    if (!create) return NULL;
+    if (app->live_card_count == app->live_card_capacity) {
+        int capacity = app->live_card_capacity == 0 ? 8 : app->live_card_capacity * 2;
+        LiveCardState *states = (LiveCardState *)realloc(app->live_cards,
+                                                         (size_t)capacity * sizeof(LiveCardState));
+        if (!states) return NULL;
+        app->live_cards = states;
+        app->live_card_capacity = capacity;
+    }
+    state = &app->live_cards[app->live_card_count];
+    memset(state, 0, sizeof(*state));
+    state->type = wcsdup_local(type);
+    state->target = wcsdup_local(target);
+    if (!state->type || !state->target) {
+        free(state->type);
+        free(state->target);
+        memset(state, 0, sizeof(*state));
+        return NULL;
+    }
+    wcscpy_s(state->value, ARRAY_COUNT(state->value), L"Waiting for update...");
+    app->live_card_count++;
+    return state;
+}
+
+static void sample_battery_card(LiveCardState *state) {
+    SYSTEM_POWER_STATUS power;
+    memset(&power, 0, sizeof(power));
+    state->ready = true;
+    if (!GetSystemPowerStatus(&power)) {
+        state->ok = false;
+        wcscpy_s(state->value, ARRAY_COUNT(state->value), L"Battery unavailable");
+        wcscpy_s(state->detail, ARRAY_COUNT(state->detail), L"Windows could not read power status");
+        return;
+    }
+    if (power.BatteryFlag == 128) {
+        state->ok = false;
+        wcscpy_s(state->value, ARRAY_COUNT(state->value), L"No battery detected");
+        wcscpy_s(state->detail, ARRAY_COUNT(state->detail),
+                  power.ACLineStatus == 1 ? L"Connected to mains power" : L"Desktop or battery not present");
+        return;
+    }
+    state->ok = true;
+    if (power.BatteryLifePercent == 255) {
+        wcscpy_s(state->value, ARRAY_COUNT(state->value), L"Battery level unknown");
+    } else {
+        swprintf_s(state->value, ARRAY_COUNT(state->value), L"%u%%  \x00B7  %ls",
+                   (unsigned)power.BatteryLifePercent,
+                   power.ACLineStatus == 1 ? L"plugged in" : L"on battery");
+    }
+    if (power.BatteryLifeTime != (DWORD)-1 && power.ACLineStatus != 1) {
+        swprintf_s(state->detail, ARRAY_COUNT(state->detail), L"Estimated %luh %lum remaining",
+                   (unsigned long)(power.BatteryLifeTime / 3600),
+                   (unsigned long)((power.BatteryLifeTime / 60) % 60));
+    } else {
+        wcscpy_s(state->detail, ARRAY_COUNT(state->detail),
+                  power.ACLineStatus == 1 ? L"Charging or fully charged" : L"Runtime estimate unavailable");
+    }
+}
+
+static void copy_wifi_ssid(const DOT11_SSID *ssid, wchar_t *out, size_t out_count) {
+    int needed;
+    if (!ssid || ssid->uSSIDLength == 0) {
+        wcscpy_s(out, out_count, L"Unknown network");
+        return;
+    }
+    needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)ssid->ucSSID,
+                                 (int)ssid->uSSIDLength, out, (int)out_count - 1);
+    if (needed <= 0) {
+        needed = MultiByteToWideChar(CP_ACP, 0, (const char *)ssid->ucSSID,
+                                     (int)ssid->uSSIDLength, out, (int)out_count - 1);
+    }
+    if (needed < 0) needed = 0;
+    out[needed] = L'\0';
+}
+
+static void sample_wifi_card(LiveCardState *state) {
+    HANDLE client = NULL;
+    DWORD negotiated = 0;
+    PWLAN_INTERFACE_INFO_LIST interfaces = NULL;
+    DWORD i;
+    state->ready = true;
+    state->ok = false;
+    wcscpy_s(state->value, ARRAY_COUNT(state->value), L"Wi-Fi disconnected");
+    wcscpy_s(state->detail, ARRAY_COUNT(state->detail), L"No connected wireless interface");
+    if (WlanOpenHandle(2, NULL, &negotiated, &client) != ERROR_SUCCESS) return;
+    if (WlanEnumInterfaces(client, NULL, &interfaces) != ERROR_SUCCESS) goto cleanup;
+    for (i = 0; i < interfaces->dwNumberOfItems; ++i) {
+        WLAN_INTERFACE_INFO *info = &interfaces->InterfaceInfo[i];
+        WLAN_CONNECTION_ATTRIBUTES *connection = NULL;
+        DWORD size = 0;
+        WLAN_OPCODE_VALUE_TYPE opcode;
+        wchar_t ssid[DOT11_SSID_MAX_LENGTH + 1];
+        if (info->isState != wlan_interface_state_connected) continue;
+        if (WlanQueryInterface(client, &info->InterfaceGuid, wlan_intf_opcode_current_connection,
+                               NULL, &size, (PVOID *)&connection, &opcode) != ERROR_SUCCESS) continue;
+        copy_wifi_ssid(&connection->wlanAssociationAttributes.dot11Ssid, ssid, ARRAY_COUNT(ssid));
+        swprintf_s(state->value, ARRAY_COUNT(state->value), L"%ls  \x00B7  %lu%% signal",
+                   ssid, (unsigned long)connection->wlanAssociationAttributes.wlanSignalQuality);
+        swprintf_s(state->detail, ARRAY_COUNT(state->detail), L"Receive %.1f  \x00B7  transmit %.1f Mbps",
+                   connection->wlanAssociationAttributes.ulRxRate / 1000.0,
+                   connection->wlanAssociationAttributes.ulTxRate / 1000.0);
+        state->ok = true;
+        WlanFreeMemory(connection);
+        break;
+    }
+cleanup:
+    if (interfaces) WlanFreeMemory(interfaces);
+    WlanCloseHandle(client, NULL);
+}
+
+static void run_storage_check(LiveCardResult *result) {
+    ULARGE_INTEGER available;
+    ULARGE_INTEGER total;
+    ULARGE_INTEGER free_total;
+    const wchar_t *path = result->target[0] ? result->target : L"C:\\";
+    if (!GetDiskFreeSpaceExW(path, &available, &total, &free_total) || total.QuadPart == 0) {
+        result->ok = false;
+        wcscpy_s(result->value, ARRAY_COUNT(result->value), L"Storage unavailable");
+        swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"Could not read %ls", path);
+        return;
+    }
+    result->ok = true;
+    swprintf_s(result->value, ARRAY_COUNT(result->value), L"%.1f GB free  \x00B7  %.0f%% used",
+               free_total.QuadPart / (1024.0 * 1024.0 * 1024.0),
+               100.0 * (double)(total.QuadPart - free_total.QuadPart) / (double)total.QuadPart);
+    swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"%ls  \x00B7  %.1f GB total",
+               path, total.QuadPart / (1024.0 * 1024.0 * 1024.0));
+}
+
+static DWORD count_event_query(const wchar_t *channel, const wchar_t *query, bool *ok) {
+    EVT_HANDLE results[64];
+    EVT_HANDLE query_handle;
+    DWORD count = 0;
+    DWORD returned = 0;
+    DWORD i;
+    *ok = false;
+    query_handle = EvtQuery(NULL, channel, query, EvtQueryChannelPath | EvtQueryForwardDirection);
+    if (!query_handle) return 0;
+    while (count < 10000) {
+        if (!EvtNext(query_handle, (DWORD)ARRAY_COUNT(results), results, 0, 0, &returned)) {
+            if (GetLastError() == ERROR_NO_MORE_ITEMS) *ok = true;
+            break;
+        }
+        for (i = 0; i < returned; ++i) EvtClose(results[i]);
+        count += returned;
+    }
+    if (count >= 10000) *ok = true;
+    EvtClose(query_handle);
+    return count;
+}
+
+static void run_ping_check(LiveCardResult *result) {
+    WSADATA wsa;
+    ADDRINFOW hints;
+    PADDRINFOW addresses = NULL;
+    HANDLE icmp = INVALID_HANDLE_VALUE;
+    unsigned char reply[sizeof(ICMP_ECHO_REPLY) + 64];
+    static const char payload[] = "LaunchBox";
+    DWORD replies;
+    const wchar_t *target = result->target[0] ? result->target : L"1.1.1.1";
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) goto failed;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    if (GetAddrInfoW(target, NULL, &hints, &addresses) != 0 || !addresses) goto cleanup;
+    icmp = IcmpCreateFile();
+    if (icmp == INVALID_HANDLE_VALUE) goto cleanup;
+    memset(reply, 0, sizeof(reply));
+    replies = IcmpSendEcho(icmp, ((struct sockaddr_in *)addresses->ai_addr)->sin_addr.S_un.S_addr,
+                           (LPVOID)payload, (WORD)(sizeof(payload) - 1), NULL,
+                           reply, sizeof(reply), 1200);
+    if (replies > 0) {
+        PICMP_ECHO_REPLY echo = (PICMP_ECHO_REPLY)reply;
+        if (echo->Status == IP_SUCCESS) {
+            result->ok = true;
+            swprintf_s(result->value, ARRAY_COUNT(result->value), L"Online  \x00B7  %lums",
+                       (unsigned long)echo->RoundTripTime);
+            swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"Ping reply from %ls", target);
+        } else {
+            result->ok = false;
+            wcscpy_s(result->value, ARRAY_COUNT(result->value), L"No ping reply");
+            swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"%ls returned ICMP status %lu",
+                       target, (unsigned long)echo->Status);
+        }
+    } else {
+        wcscpy_s(result->value, ARRAY_COUNT(result->value), L"No ping reply");
+        swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"%ls did not respond", target);
+    }
+cleanup:
+    if (icmp != INVALID_HANDLE_VALUE) IcmpCloseHandle(icmp);
+    if (addresses) FreeAddrInfoW(addresses);
+    WSACleanup();
+    if (result->value[0]) return;
+failed:
+    wcscpy_s(result->value, ARRAY_COUNT(result->value), L"Ping unavailable");
+    swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"Could not resolve or ping %ls", target);
+}
+
+static void run_event_check(LiveCardResult *result) {
+    static const wchar_t error_query[] =
+        L"*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 86400000]]]";
+    static const wchar_t warning_query[] =
+        L"*[System[Level=3 and TimeCreated[timediff(@SystemTime) <= 86400000]]]";
+    const wchar_t *channel = result->target[0] ? result->target : L"System";
+    bool errors_ok = false;
+    bool warnings_ok = false;
+    DWORD errors = count_event_query(channel, error_query, &errors_ok);
+    DWORD warnings = count_event_query(channel, warning_query, &warnings_ok);
+    result->ok = errors_ok && warnings_ok;
+    if (!result->ok) {
+        wcscpy_s(result->value, ARRAY_COUNT(result->value), L"Event log unavailable");
+        swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"Could not query the %ls log", channel);
+        return;
+    }
+    swprintf_s(result->value, ARRAY_COUNT(result->value), L"%lu error%ls  \x00B7  %lu warning%ls",
+               (unsigned long)errors, errors == 1 ? L"" : L"s",
+               (unsigned long)warnings, warnings == 1 ? L"" : L"s");
+    swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"%ls log  \x00B7  last 24 hours", channel);
+}
+
+static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
+    LiveCardRequest *request = (LiveCardRequest *)parameter;
+    LiveCardResult *result = (LiveCardResult *)calloc(1, sizeof(LiveCardResult));
+    if (result) {
+        result->type = request->type;
+        result->target = request->target;
+        request->type = NULL;
+        request->target = NULL;
+        if (_wcsicmp(result->type, L"ping") == 0) run_ping_check(result);
+        else if (_wcsicmp(result->type, L"storage") == 0) run_storage_check(result);
+        else run_event_check(result);
+        if (!PostMessageW(request->hwnd, WM_APP_LIVE_CARD_UPDATED, 0, (LPARAM)result)) {
+            free(result->type);
+            free(result->target);
+            free(result);
+        }
+    }
+    free(request->type);
+    free(request->target);
+    free(request);
+    return 0;
+}
+
+static void start_live_card_fetch(AppState *app, LiveCardState *state) {
+    LiveCardRequest *request;
+    HANDLE thread;
+    if (!app || !app->hwnd || !state || state->fetching) return;
+    request = (LiveCardRequest *)calloc(1, sizeof(LiveCardRequest));
+    if (!request) return;
+    request->hwnd = app->hwnd;
+    request->type = wcsdup_local(state->type);
+    request->target = wcsdup_local(state->target);
+    if (!request->type || !request->target) {
+        free(request->type);
+        free(request->target);
+        free(request);
+        return;
+    }
+    state->fetching = true;
+    thread = CreateThread(NULL, 0, live_card_thread_proc, request, 0, NULL);
+    if (!thread) {
+        state->fetching = false;
+        free(request->type);
+        free(request->target);
+        free(request);
+        return;
+    }
+    CloseHandle(thread);
+}
+
+static bool live_card_state_is_referenced(const AppState *app, const LiveCardState *state) {
+    int i;
+    for (i = 0; i < app->entries.count; ++i) {
+        const Entry *entry = &app->entries.items[i];
+        const wchar_t *target = entry->command ? entry->command : L"";
+        if (entry->card_type && _wcsicmp(entry->card_type, state->type) == 0 &&
+            _wcsicmp(target, state->target) == 0) return true;
+    }
+    return false;
+}
+
+static void prune_live_card_states(AppState *app) {
+    int i = 0;
+    while (i < app->live_card_count) {
+        LiveCardState *state = &app->live_cards[i];
+        if (live_card_state_is_referenced(app, state)) {
+            i++;
+            continue;
+        }
+        free(state->type);
+        free(state->target);
+        app->live_card_count--;
+        if (i < app->live_card_count) {
+            memmove(state, state + 1,
+                    (size_t)(app->live_card_count - i) * sizeof(LiveCardState));
+        }
+        memset(&app->live_cards[app->live_card_count], 0, sizeof(LiveCardState));
+    }
+}
+
+static void sample_live_card_states(AppState *app) {
+    int i;
+    if (!app) return;
+    prune_live_card_states(app);
+    for (i = 0; i < app->entries.count; ++i) {
+        const Entry *entry = &app->entries.items[i];
+        if (is_live_card_type(entry->card_type)) {
+            find_live_card_state(app, entry->card_type, entry->command, true);
+        }
+    }
+    for (i = 0; i < app->live_card_count; ++i) {
+        LiveCardState *state = &app->live_cards[i];
+        if (_wcsicmp(state->type, L"ping") == 0 || _wcsicmp(state->type, L"events") == 0 ||
+            _wcsicmp(state->type, L"storage") == 0) {
+            if (!state->fetching && (!state->ready || state->cycles_since_refresh >= 30)) {
+                state->cycles_since_refresh = 0;
+                start_live_card_fetch(app, state);
+            } else if (state->ready && !state->fetching) {
+                state->cycles_since_refresh++;
+            }
+        } else if (_wcsicmp(state->type, L"battery") == 0) {
+            sample_battery_card(state);
+        } else if (_wcsicmp(state->type, L"wifi") == 0) {
+            sample_wifi_card(state);
+        }
+    }
+}
+
+static void free_live_card_states(AppState *app) {
+    int i;
+    if (!app) return;
+    for (i = 0; i < app->live_card_count; ++i) {
+        free(app->live_cards[i].type);
+        free(app->live_cards[i].target);
+    }
+    free(app->live_cards);
+    app->live_cards = NULL;
+    app->live_card_count = 0;
+    app->live_card_capacity = 0;
+}
+
 static AppState *g_sort_app_ctx;
 
 static int compare_entry_index_by_order(const void *a, const void *b) {
@@ -1121,6 +1584,7 @@ static bool entry_is_monitor(const Entry *entry) {
            _wcsicmp(entry->card_type, L"memory") == 0 ||
            _wcsicmp(entry->card_type, L"disk") == 0 ||
            _wcsicmp(entry->card_type, L"network") == 0 ||
+           _wcsicmp(entry->card_type, L"gpu") == 0 ||
            _wcsicmp(entry->card_type, L"status") == 0;
 }
 
@@ -1132,9 +1596,14 @@ static bool entry_is_process(const Entry *entry) {
     return entry && entry->card_type && _wcsicmp(entry->card_type, L"process") == 0;
 }
 
+static bool entry_is_live_card(const Entry *entry) {
+    return entry && is_live_card_type(entry->card_type);
+}
+
 static const wchar_t *monitor_launch_target(const Entry *entry) {
     if (!entry_is_monitor(entry)) return NULL;
     if (_wcsicmp(entry->card_type, L"cpu") == 0 ||
+        _wcsicmp(entry->card_type, L"gpu") == 0 ||
         _wcsicmp(entry->card_type, L"memory") == 0 ||
         _wcsicmp(entry->card_type, L"status") == 0) return L"taskmgr.exe";
     return L"resmon.exe";
@@ -1158,7 +1627,8 @@ static int find_category_index(const AppState *app, const wchar_t *name) {
 static bool app_has_monitor_cards(const AppState *app) {
     int i;
     for (i = 0; i < app->entries.count; ++i) {
-        if (entry_is_monitor(&app->entries.items[i]) || entry_is_process(&app->entries.items[i])) return true;
+        if (entry_is_monitor(&app->entries.items[i]) || entry_is_process(&app->entries.items[i]) ||
+            entry_is_live_card(&app->entries.items[i])) return true;
     }
     return false;
 }
@@ -1168,7 +1638,8 @@ static void invalidate_visible_monitor_cards(AppState *app) {
     for (i = 0; i < app->entries.count; ++i) {
         int category_index;
         RECT rect;
-        if (!entry_is_monitor(&app->entries.items[i]) && !entry_is_process(&app->entries.items[i])) continue;
+        if (!entry_is_monitor(&app->entries.items[i]) && !entry_is_process(&app->entries.items[i]) &&
+            !entry_is_live_card(&app->entries.items[i])) continue;
         category_index = find_category_index(app, entry_category_name(&app->entries.items[i]));
         if (category_index >= 0 && app->categories[category_index].collapsed) continue;
         rect = app->cards[i].rect;
@@ -2571,6 +3042,20 @@ static void draw_monitor_content(HDC hdc, const AppState *app, const Entry *entr
         wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Resource Monitor");
         first = monitor->network_down;
         second = monitor->network_up;
+    } else if (_wcsicmp(entry->card_type, L"gpu") == 0) {
+        double current = monitor->count > 0 ? monitor->gpu[latest] : 0.0;
+        double memory_gb = monitor->gpu_memory_used / (1024.0 * 1024.0 * 1024.0);
+        if (!monitor->gpu_ready) {
+            wcscpy_s(value_text, ARRAY_COUNT(value_text), L"GPU utilization unavailable");
+        } else if (monitor->gpu_memory_ready) {
+            swprintf(value_text, ARRAY_COUNT(value_text), L"%.0f%% usage  |  %.1f GB dedicated memory",
+                     current, memory_gb);
+        } else {
+            swprintf(value_text, ARRAY_COUNT(value_text), L"%.0f%% usage  |  memory unavailable", current);
+        }
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Task Manager");
+        first = monitor->gpu;
+        fixed_max = 100.0;
     } else {
         ULONGLONG uptime_minutes = GetTickCount64() / 60000;
         double current_cpu = monitor->count > 0 ? monitor->cpu[latest] : 0.0;
@@ -2588,6 +3073,35 @@ static void draw_monitor_content(HDC hdc, const AppState *app, const Entry *entr
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_monitor_graph(hdc, app, graph_rect, first, second, monitor->count, fixed_max, ghosted);
     draw_text_line(hdc, footer_text, footer_rect, app->font_small,
+                   ghosted ? app->colors.border : app->colors.text_muted,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+static void draw_live_card_content(HDC hdc, AppState *app, const Entry *entry,
+                                   RECT card_rect, int title_h, bool ghosted) {
+    LiveCardState *state = find_live_card_state(app, entry->card_type, entry->command, false);
+    const wchar_t *value = state ? state->value : L"Waiting for update...";
+    const wchar_t *detail = state ? state->detail : L"";
+    const wchar_t *footer = L"Click to refresh";
+    COLORREF value_color = app->colors.text_prim;
+    RECT value_rect = {card_rect.left + CARD_PAD, card_rect.top + CARD_PAD + title_h + 9,
+                       card_rect.right - CARD_PAD, card_rect.top + CARD_PAD + title_h + 31};
+    RECT detail_rect = {card_rect.left + CARD_PAD, value_rect.bottom + 8,
+                        card_rect.right - CARD_PAD, value_rect.bottom + 28};
+    RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 14,
+                        card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
+    if (state && state->ready) value_color = state->ok ? RGB(0x4A, 0xDE, 0x80) : RGB(0xF8, 0x71, 0x71);
+    if (_wcsicmp(entry->card_type, L"battery") == 0) footer = L"\x25B6 Click to open battery settings";
+    else if (_wcsicmp(entry->card_type, L"wifi") == 0) footer = L"\x25B6 Click to open Wi-Fi settings";
+    else if (_wcsicmp(entry->card_type, L"storage") == 0) footer = L"\x25B6 Click to open this location";
+    else if (_wcsicmp(entry->card_type, L"events") == 0) footer = L"\x25B6 Click to open Event Viewer";
+    draw_text_line(hdc, value, value_rect, app->font_card_title,
+                   ghosted ? app->colors.text_muted : value_color,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    draw_text_line(hdc, detail, detail_rect, app->font_small,
+                   ghosted ? app->colors.border : app->colors.text_mono,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    draw_text_line(hdc, footer, footer_rect, app->font_small,
                    ghosted ? app->colors.border : app->colors.text_muted,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
@@ -2780,6 +3294,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         bool is_rss = entry->rss_url && entry->rss_url[0];
         bool is_monitor = entry_is_monitor(entry);
         bool is_live_status = entry_is_website(entry) || entry_is_process(entry);
+        bool is_live_card = entry_is_live_card(entry);
         RssState *rss = is_rss ? find_rss_state(app, entry->rss_url) : NULL;
         int entry_category_index = find_category_index(app, entry_category_name(entry));
         HICON icon = get_entry_icon(app, entry);
@@ -2900,6 +3415,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         }
         if (is_live_status) {
             draw_live_status_content(memdc, app, entry, card_rect, title_h, is_category_ghosted);
+            SelectClipRgn(memdc, NULL);
+            continue;
+        }
+        if (is_live_card) {
+            draw_live_card_content(memdc, app, entry, card_rect, title_h, is_category_ghosted);
             SelectClipRgn(memdc, NULL);
             continue;
         }
@@ -3233,6 +3753,49 @@ static int find_nearest_card_in_category(const AppState *app, const wchar_t *cat
         }
     }
     return best;
+}
+
+static void update_card_drag_target(AppState *app, int x, int y) {
+    int target;
+    int target_card = -1;
+    bool insert_after = false;
+    int hit_y = clamp_i(y, HEADER_H, HEADER_H + app->scroll_h - 1);
+    target = hit_test_category_zone(app, x, hit_y);
+    if (target >= 0) {
+        int content_y = hit_y - HEADER_H + app->scroll_y;
+        target_card = find_nearest_card_in_category(app, app->categories[target].name,
+                                                     app->pressed_card, x, content_y, &insert_after);
+    }
+    app->card_drag_target_category = target;
+    app->card_drag_target_card = target_card;
+    app->card_drag_insert_after = insert_after;
+}
+
+static bool auto_scroll_card_drag(AppState *app) {
+    int top = HEADER_H;
+    int bottom = HEADER_H + app->scroll_h;
+    int distance = 0;
+    int direction = 0;
+    int step;
+    int next;
+    if (!app->card_dragging || app->max_scroll <= 0 || app->scroll_h <= 0) return false;
+    if (app->last_mouse_y < top + CARD_DRAG_SCROLL_EDGE && app->scroll_y > 0) {
+        direction = -1;
+        distance = top + CARD_DRAG_SCROLL_EDGE - app->last_mouse_y;
+    } else if (app->last_mouse_y >= bottom - CARD_DRAG_SCROLL_EDGE && app->scroll_y < app->max_scroll) {
+        direction = 1;
+        distance = app->last_mouse_y - (bottom - CARD_DRAG_SCROLL_EDGE) + 1;
+    }
+    if (direction == 0) return false;
+    distance = clamp_i(distance, 1, CARD_DRAG_SCROLL_EDGE);
+    step = CARD_DRAG_SCROLL_MIN_STEP +
+           ((CARD_DRAG_SCROLL_MAX_STEP - CARD_DRAG_SCROLL_MIN_STEP) * distance) /
+           CARD_DRAG_SCROLL_EDGE;
+    next = clamp_i(app->scroll_y + direction * step, 0, app->max_scroll);
+    if (next == app->scroll_y) return false;
+    app->scroll_y = next;
+    update_card_drag_target(app, app->last_mouse_x, app->last_mouse_y);
+    return true;
 }
 
 static int hit_test_footer_button(const AppState *app, int x, int y) {
@@ -5095,6 +5658,31 @@ static void launch_card_at(AppState *app, HWND hwnd, int index) {
         start_or_restart_process_card(app, hwnd, index);
         return;
     }
+    if (entry_is_live_card(entry)) {
+        HINSTANCE result = (HINSTANCE)33;
+        if (_wcsicmp(entry->card_type, L"ping") == 0) {
+            LiveCardState *state = find_live_card_state(app, entry->card_type, entry->command, true);
+            if (state && !state->fetching) {
+                state->ready = false;
+                wcscpy_s(state->value, ARRAY_COUNT(state->value), L"Checking host...");
+                start_live_card_fetch(app, state);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return;
+        }
+        if (_wcsicmp(entry->card_type, L"battery") == 0) {
+            result = ShellExecuteW(hwnd, L"open", L"ms-settings:powersleep", NULL, NULL, SW_SHOWNORMAL);
+        } else if (_wcsicmp(entry->card_type, L"wifi") == 0) {
+            result = ShellExecuteW(hwnd, L"open", L"ms-settings:network-wifi", NULL, NULL, SW_SHOWNORMAL);
+        } else if (_wcsicmp(entry->card_type, L"storage") == 0) {
+            result = ShellExecuteW(hwnd, L"open", entry->command && entry->command[0] ? entry->command : L"C:\\",
+                                   NULL, NULL, SW_SHOWNORMAL);
+        } else if (_wcsicmp(entry->card_type, L"events") == 0) {
+            result = ShellExecuteW(hwnd, L"open", L"eventvwr.msc", NULL, NULL, SW_SHOWNORMAL);
+        }
+        if ((INT_PTR)result <= 32) show_error_box(L"LaunchBox Error", L"Failed to open the live card target.");
+        return;
+    }
     if (entry_is_monitor(entry)) {
         const wchar_t *target = monitor_launch_target(entry);
         HINSTANCE result;
@@ -5183,6 +5771,29 @@ static void search_end(AppState *app) {
     app->search_match_card = -1;
 }
 
+static void cancel_pointer_interaction(HWND hwnd, AppState *app) {
+    bool active = app->pressed_category >= 0 || app->category_dragging ||
+                  app->pressed_card >= 0 || app->card_dragging || app->scroll_dragging ||
+                  app->btn_collapse_all.pressed || app->btn_edit.pressed ||
+                  app->btn_reload.pressed || app->btn_new_category.pressed ||
+                  app->btn_new_card.pressed;
+    app->pressed_category = -1;
+    app->category_dragging = false;
+    app->pressed_card = -1;
+    app->card_dragging = false;
+    app->card_drag_target_category = -1;
+    app->card_drag_target_card = -1;
+    app->card_drag_insert_after = false;
+    app->scroll_dragging = false;
+    app->btn_collapse_all.pressed = false;
+    app->btn_edit.pressed = false;
+    app->btn_reload.pressed = false;
+    app->btn_new_category.pressed = false;
+    app->btn_new_card.pressed = false;
+    KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
+    if (active) InvalidateRect(hwnd, NULL, FALSE);
+}
+
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     AppState *app = &g_app;
     switch (msg) {
@@ -5228,19 +5839,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     (abs(x - app->card_drag_start_x) >= CATEGORY_DRAG_THRESHOLD ||
                      abs(y - app->card_drag_start_y) >= CATEGORY_DRAG_THRESHOLD)) {
                     app->card_dragging = true;
+                    SetTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID, CARD_DRAG_SCROLL_MS, NULL);
                 }
                 if (app->card_dragging) {
-                    int target = hit_test_category_zone(app, x, y);
-                    int target_card = -1;
-                    bool insert_after = false;
-                    if (target >= 0) {
-                        int content_y = y - HEADER_H + app->scroll_y;
-                        target_card = find_nearest_card_in_category(app, app->categories[target].name,
-                                                                     app->pressed_card, x, content_y, &insert_after);
-                    }
-                    app->card_drag_target_category = target;
-                    app->card_drag_target_card = target_card;
-                    app->card_drag_insert_after = insert_after;
+                    update_card_drag_target(app, x, y);
                     InvalidateRect(hwnd, NULL, FALSE);
                     SetCursor(LoadCursorW(NULL, IDC_SIZEALL));
                 }
@@ -5375,6 +5977,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             app->btn_new_category.pressed = false;
             app->btn_new_card.pressed = false;
             app->scroll_dragging = false;
+            KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
             ReleaseCapture();
             InvalidateRect(hwnd, NULL, FALSE);
             if (was_dragging) return 0;
@@ -5433,6 +6036,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 return 0;
             }
+            if (wParam == CARD_DRAG_SCROLL_TIMER_ID) {
+                if (!app->card_dragging) {
+                    KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
+                } else if (auto_scroll_card_drag(app)) {
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return 0;
+            }
             if (wParam == RSS_CYCLE_TIMER_ID) {
                 int i;
                 for (i = 0; i < app->rss_feed_count; ++i) {
@@ -5460,6 +6071,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (app_has_monitor_cards(app)) {
                     sample_monitor_state(app);
                     sample_process_states(app);
+                    sample_live_card_states(app);
                     invalidate_visible_monitor_cards(app);
                 }
                 return 0;
@@ -5511,6 +6123,24 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             free_website_result(result);
             InvalidateRect(hwnd, NULL, FALSE);
         } return 0;
+        case WM_APP_LIVE_CARD_UPDATED: {
+            LiveCardResult *result = (LiveCardResult *)lParam;
+            LiveCardState *state = result ? find_live_card_state(app, result->type, result->target, false) : NULL;
+            if (state) {
+                state->fetching = false;
+                state->ready = true;
+                state->ok = result->ok;
+                state->cycles_since_refresh = 0;
+                wcscpy_s(state->value, ARRAY_COUNT(state->value), result->value);
+                wcscpy_s(state->detail, ARRAY_COUNT(state->detail), result->detail);
+            }
+            if (result) {
+                free(result->type);
+                free(result->target);
+                free(result);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+        } return 0;
         case WM_APP_LAUNCH_STARTED: {
             RunNotify *notify = (RunNotify *)lParam;
             running_add(app, notify->title, notify->category);
@@ -5536,6 +6166,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 InvalidateRect(hwnd, NULL, FALSE);
             }
         } return 0;
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED:
+            cancel_pointer_interaction(hwnd, app);
+            return 0;
         case WM_SIZE: {
             int client_w = LOWORD(lParam);
             int client_h = HIWORD(lParam);
@@ -5635,6 +6269,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             KillTimer(hwnd, 1);
             KillTimer(hwnd, RSS_CYCLE_TIMER_ID);
             KillTimer(hwnd, MONITOR_TIMER_ID);
+            KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
             if (!IsIconic(hwnd) && !IsZoomed(hwnd)) {
                 save_window_size(app);
             }
@@ -5647,6 +6282,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             free_rss_states(app);
             free_website_states(app);
             free_process_states(app);
+            free_live_card_states(app);
             cleanup_monitor_state(app);
             free(app->cards);
             free_categories(app);
@@ -5879,6 +6515,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
 
     SetTimer(g_app.hwnd, RSS_CYCLE_TIMER_ID, RSS_CYCLE_MS, NULL);
     SetTimer(g_app.hwnd, MONITOR_TIMER_ID, MONITOR_SAMPLE_MS, NULL);
+    sample_live_card_states(&g_app);
     start_all_rss_fetches(&g_app);
     start_all_website_fetches(&g_app);
 
