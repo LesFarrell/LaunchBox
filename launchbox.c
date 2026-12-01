@@ -70,11 +70,11 @@
 #define MONITOR_SAMPLE_MS 1000
 #define MONITOR_HISTORY 60
 #define WEBSITE_REFRESH_CYCLES 2
-#define CARD_DRAG_SCROLL_TIMER_ID 4
-#define CARD_DRAG_SCROLL_MS 30
-#define CARD_DRAG_SCROLL_EDGE 48
-#define CARD_DRAG_SCROLL_MIN_STEP 4
-#define CARD_DRAG_SCROLL_MAX_STEP 24
+#define DRAG_SCROLL_TIMER_ID 4
+#define DRAG_SCROLL_MS 30
+#define DRAG_SCROLL_EDGE 48
+#define DRAG_SCROLL_MIN_STEP 4
+#define DRAG_SCROLL_MAX_STEP 24
 
 typedef struct {
     wchar_t *title;
@@ -3818,30 +3818,35 @@ static void update_card_drag_target(AppState *app, int x, int y) {
     app->card_drag_insert_after = insert_after;
 }
 
-static bool auto_scroll_card_drag(AppState *app) {
+static bool auto_scroll_active_drag(AppState *app) {
     int top = HEADER_H;
     int bottom = HEADER_H + app->scroll_h;
     int distance = 0;
     int direction = 0;
     int step;
     int next;
-    if (!app->card_dragging || app->max_scroll <= 0 || app->scroll_h <= 0) return false;
-    if (app->last_mouse_y < top + CARD_DRAG_SCROLL_EDGE && app->scroll_y > 0) {
+    if ((!app->card_dragging && !app->category_dragging) ||
+        app->max_scroll <= 0 || app->scroll_h <= 0) return false;
+    if (app->last_mouse_y < top + DRAG_SCROLL_EDGE && app->scroll_y > 0) {
         direction = -1;
-        distance = top + CARD_DRAG_SCROLL_EDGE - app->last_mouse_y;
-    } else if (app->last_mouse_y >= bottom - CARD_DRAG_SCROLL_EDGE && app->scroll_y < app->max_scroll) {
+        distance = top + DRAG_SCROLL_EDGE - app->last_mouse_y;
+    } else if (app->last_mouse_y >= bottom - DRAG_SCROLL_EDGE && app->scroll_y < app->max_scroll) {
         direction = 1;
-        distance = app->last_mouse_y - (bottom - CARD_DRAG_SCROLL_EDGE) + 1;
+        distance = app->last_mouse_y - (bottom - DRAG_SCROLL_EDGE) + 1;
     }
     if (direction == 0) return false;
-    distance = clamp_i(distance, 1, CARD_DRAG_SCROLL_EDGE);
-    step = CARD_DRAG_SCROLL_MIN_STEP +
-           ((CARD_DRAG_SCROLL_MAX_STEP - CARD_DRAG_SCROLL_MIN_STEP) * distance) /
-           CARD_DRAG_SCROLL_EDGE;
+    distance = clamp_i(distance, 1, DRAG_SCROLL_EDGE);
+    step = DRAG_SCROLL_MIN_STEP +
+           ((DRAG_SCROLL_MAX_STEP - DRAG_SCROLL_MIN_STEP) * distance) /
+           DRAG_SCROLL_EDGE;
     next = clamp_i(app->scroll_y + direction * step, 0, app->max_scroll);
     if (next == app->scroll_y) return false;
     app->scroll_y = next;
-    update_card_drag_target(app, app->last_mouse_x, app->last_mouse_y);
+    if (app->category_dragging) {
+        maybe_drag_category(app, app->last_mouse_y);
+    } else {
+        update_card_drag_target(app, app->last_mouse_x, app->last_mouse_y);
+    }
     return true;
 }
 
@@ -6095,7 +6100,7 @@ static void cancel_pointer_interaction(HWND hwnd, AppState *app) {
     app->btn_reload.pressed = false;
     app->btn_new_category.pressed = false;
     app->btn_new_card.pressed = false;
-    KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
+    KillTimer(hwnd, DRAG_SCROLL_TIMER_ID);
     if (active) InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -6152,6 +6157,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 if (!app->category_dragging &&
                     abs(mouse_y - app->category_drag_start_y) >= CATEGORY_DRAG_THRESHOLD) {
                     app->category_dragging = true;
+                    SetTimer(hwnd, DRAG_SCROLL_TIMER_ID, DRAG_SCROLL_MS, NULL);
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 if (app->category_dragging) {
@@ -6170,7 +6176,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     (abs(x - app->card_drag_start_x) >= CATEGORY_DRAG_THRESHOLD ||
                      abs(y - app->card_drag_start_y) >= CATEGORY_DRAG_THRESHOLD)) {
                     app->card_dragging = true;
-                    SetTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID, CARD_DRAG_SCROLL_MS, NULL);
+                    SetTimer(hwnd, DRAG_SCROLL_TIMER_ID, DRAG_SCROLL_MS, NULL);
                 }
                 if (app->card_dragging) {
                     update_card_drag_target(app, x, y);
@@ -6308,7 +6314,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             app->btn_new_category.pressed = false;
             app->btn_new_card.pressed = false;
             app->scroll_dragging = false;
-            KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
+            KillTimer(hwnd, DRAG_SCROLL_TIMER_ID);
             ReleaseCapture();
             InvalidateRect(hwnd, NULL, FALSE);
             if (was_dragging) return 0;
@@ -6368,10 +6374,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
                 return 0;
             }
-            if (wParam == CARD_DRAG_SCROLL_TIMER_ID) {
-                if (!app->card_dragging) {
-                    KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
-                } else if (auto_scroll_card_drag(app)) {
+            if (wParam == DRAG_SCROLL_TIMER_ID) {
+                if (!app->card_dragging && !app->category_dragging) {
+                    KillTimer(hwnd, DRAG_SCROLL_TIMER_ID);
+                } else if (auto_scroll_active_drag(app)) {
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
                 return 0;
@@ -6601,7 +6607,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             KillTimer(hwnd, 1);
             KillTimer(hwnd, RSS_CYCLE_TIMER_ID);
             KillTimer(hwnd, MONITOR_TIMER_ID);
-            KillTimer(hwnd, CARD_DRAG_SCROLL_TIMER_ID);
+            KillTimer(hwnd, DRAG_SCROLL_TIMER_ID);
             if (!IsIconic(hwnd) && !IsZoomed(hwnd)) {
                 save_window_size(app);
             }
