@@ -53,6 +53,12 @@ void free_entry(Entry *entry) {
     free(entry->script_file);
     free(entry->rss_url);
     free(entry->card_type);
+    free(entry->prompt_label);
+    free(entry->prompt_default);
+    free(entry->primary_label);
+    free(entry->secondary_label);
+    free(entry->secondary_command);
+    free(entry->secondary_arguments);
     memset(entry, 0, sizeof(*entry));
 }
 
@@ -427,6 +433,24 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
         } else if (strcmp(key, "cardType") == 0) {
             entry->card_type = parse_json_string_w(p);
             ok = entry->card_type != NULL;
+        } else if (strcmp(key, "promptLabel") == 0) {
+            entry->prompt_label = parse_json_string_w(p);
+            ok = entry->prompt_label != NULL;
+        } else if (strcmp(key, "promptDefault") == 0) {
+            entry->prompt_default = parse_json_string_w(p);
+            ok = entry->prompt_default != NULL;
+        } else if (strcmp(key, "primaryLabel") == 0) {
+            entry->primary_label = parse_json_string_w(p);
+            ok = entry->primary_label != NULL;
+        } else if (strcmp(key, "secondaryLabel") == 0) {
+            entry->secondary_label = parse_json_string_w(p);
+            ok = entry->secondary_label != NULL;
+        } else if (strcmp(key, "secondaryCommand") == 0) {
+            entry->secondary_command = parse_json_string_w(p);
+            ok = entry->secondary_command != NULL;
+        } else if (strcmp(key, "secondaryArguments") == 0) {
+            entry->secondary_arguments = parse_json_string_w(p);
+            ok = entry->secondary_arguments != NULL;
         } else if (strcmp(key, "runHidden") == 0) {
             ok = parse_bool_value(p, &entry->run_hidden);
         } else if (strcmp(key, "keepOpen") == 0) {
@@ -456,8 +480,16 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
     if (!entry->script_file) entry->script_file = wcsdup_local(L"");
     if (!entry->rss_url) entry->rss_url = wcsdup_local(L"");
     if (!entry->card_type) entry->card_type = wcsdup_local(L"");
+    if (!entry->prompt_label) entry->prompt_label = wcsdup_local(L"");
+    if (!entry->prompt_default) entry->prompt_default = wcsdup_local(L"");
+    if (!entry->primary_label) entry->primary_label = wcsdup_local(L"");
+    if (!entry->secondary_label) entry->secondary_label = wcsdup_local(L"");
+    if (!entry->secondary_command) entry->secondary_command = wcsdup_local(L"");
+    if (!entry->secondary_arguments) entry->secondary_arguments = wcsdup_local(L"");
     if (!(entry->category && entry->title && entry->description && entry->command && entry->arguments &&
-          entry->working_directory && entry->script_file && entry->rss_url && entry->card_type)) return false;
+          entry->working_directory && entry->script_file && entry->rss_url && entry->card_type &&
+          entry->prompt_label && entry->prompt_default && entry->primary_label && entry->secondary_label &&
+          entry->secondary_command && entry->secondary_arguments)) return false;
     return escape_drawtext_ampersands(&entry->category) &&
            escape_drawtext_ampersands(&entry->title);
 }
@@ -678,6 +710,18 @@ bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) 
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->rss_url ? entry->rss_url : L"");
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"cardType\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->card_type ? entry->card_type : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"promptLabel\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->prompt_label ? entry->prompt_label : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"promptDefault\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->prompt_default ? entry->prompt_default : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"primaryLabel\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->primary_label ? entry->primary_label : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"secondaryLabel\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_label ? entry->secondary_label : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"secondaryCommand\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_command ? entry->secondary_command : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"secondaryArguments\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_arguments ? entry->secondary_arguments : L"");
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"workingDirectory\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->working_directory);
         ok = ok && buf_append_str(&buf, &len, &cap, entry->run_hidden ? ",\r\n    \"runHidden\": true" : ",\r\n    \"runHidden\": false");

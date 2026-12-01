@@ -16,6 +16,12 @@ typedef struct {
     wchar_t *script_file;
     wchar_t *rss_url;
     wchar_t *card_type;
+    wchar_t *prompt_label;
+    wchar_t *prompt_default;
+    wchar_t *primary_label;
+    wchar_t *secondary_label;
+    wchar_t *secondary_command;
+    wchar_t *secondary_arguments;
     bool run_hidden;
     bool keep_open;
     bool elevated;

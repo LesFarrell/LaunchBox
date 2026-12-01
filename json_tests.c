@@ -8,7 +8,9 @@
 static int write_fixture(const wchar_t *path) {
     static const char json[] =
         "["
-        "{\"title\":\"Research & Development\",\"category\":\"Files & Storage\",\"cardType\":\"cpu\"},"
+        "{\"title\":\"Research & Development\",\"category\":\"Files & Storage\",\"cardType\":\"prompt\","
+        "\"promptLabel\":\"Port:\",\"promptDefault\":\"443\",\"primaryLabel\":\"Run\","
+        "\"secondaryLabel\":\"Open\",\"secondaryCommand\":\"explorer.exe\",\"secondaryArguments\":\"C:\\\\\"},"
         "{\"title\":\"Already && Escaped\",\"category\":\"Audio && Display\"}"
         "]";
     FILE *file = NULL;
@@ -53,13 +55,20 @@ int main(void) {
     if (load_entries_from_file(input_path, &entries) != JSON_LOAD_OK || entries.count != 2) goto done;
     if (wcscmp(entries.items[0].title, L"Research && Development") != 0 ||
         wcscmp(entries.items[0].category, L"Files && Storage") != 0 ||
-        wcscmp(entries.items[0].card_type, L"cpu") != 0 ||
+        wcscmp(entries.items[0].card_type, L"prompt") != 0 ||
+        wcscmp(entries.items[0].prompt_label, L"Port:") != 0 ||
+        wcscmp(entries.items[0].prompt_default, L"443") != 0 ||
+        wcscmp(entries.items[0].primary_label, L"Run") != 0 ||
+        wcscmp(entries.items[0].secondary_label, L"Open") != 0 ||
+        wcscmp(entries.items[0].secondary_command, L"explorer.exe") != 0 ||
+        wcscmp(entries.items[0].secondary_arguments, L"C:\\") != 0 ||
         wcscmp(entries.items[1].title, L"Already && Escaped") != 0 ||
         wcscmp(entries.items[1].category, L"Audio && Display") != 0 ||
         entries.items[1].card_type[0] != L'\0') goto done;
     if (!save_entries_to_file(output_path, &entries)) goto done;
     saved = read_file(output_path);
-    if (!saved || !strstr(saved, "Research & Development") ||
+    if (!saved || !strstr(saved, "Research & Development") || !strstr(saved, "promptLabel") ||
+        !strstr(saved, "secondaryCommand") ||
         !strstr(saved, "Already & Escaped") || strstr(saved, "Research && Development")) goto done;
     if (_wfopen_s(&protected_file, protected_path, L"wb") != 0 || !protected_file) goto done;
     if (fwrite("preserve", 1, 8, protected_file) != 8) {

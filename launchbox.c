@@ -48,6 +48,7 @@
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "wlanapi.lib")
 #pragma comment(lib, "wevtapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 #define IDI_APP 101
 
@@ -403,7 +404,7 @@ static void delete_category(AppState *app, int category_index);
 static void rename_category(AppState *app, int category_index);
 static void new_card_in_category(AppState *app, int category_index);
 static void new_card_default(AppState *app);
-static void launch_card_at(AppState *app, HWND hwnd, int index);
+static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_action);
 static bool entry_is_running(AppState *app, const Entry *entry);
 static void running_add(AppState *app, const wchar_t *title, const wchar_t *category);
 static void running_remove(AppState *app, const wchar_t *title, const wchar_t *category);
@@ -1113,7 +1114,8 @@ static void sample_process_states(AppState *app) {
     if (!app) return;
     for (i = 0; i < app->entries.count; ++i) {
         const Entry *entry = &app->entries.items[i];
-        if (entry->card_type && _wcsicmp(entry->card_type, L"process") == 0) {
+        if (entry->card_type && (_wcsicmp(entry->card_type, L"process") == 0 ||
+                                 _wcsicmp(entry->card_type, L"toggle-process") == 0)) {
             find_process_state(app, entry->command, true);
         }
     }
@@ -1135,7 +1137,8 @@ static bool is_live_card_type(const wchar_t *type) {
                     _wcsicmp(type, L"battery") == 0 ||
                     _wcsicmp(type, L"wifi") == 0 ||
                     _wcsicmp(type, L"storage") == 0 ||
-                    _wcsicmp(type, L"events") == 0);
+                    _wcsicmp(type, L"events") == 0 ||
+                    _wcsicmp(type, L"optonav-health") == 0);
 }
 
 static LiveCardState *find_live_card_state(AppState *app, const wchar_t *type,
@@ -1367,6 +1370,57 @@ static void run_event_check(LiveCardResult *result) {
     swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"%ls log  \x00B7  last 24 hours", channel);
 }
 
+static void run_optonav_health_check(LiveCardResult *result) {
+    static const wchar_t *const expected[] = {
+        L"optonav-ui.exe", L"MariaServiceHoster.exe", L"CoreController.exe", L"elevation_server.exe"
+    };
+    bool found[ARRAY_COUNT(expected)] = {false};
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W process;
+    DWORD table_size = 0;
+    MIB_TCPTABLE_OWNER_PID *table = NULL;
+    bool port_listening = false;
+    int running = 0;
+    int i;
+
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        memset(&process, 0, sizeof(process));
+        process.dwSize = sizeof(process);
+        if (Process32FirstW(snapshot, &process)) {
+            do {
+                for (i = 0; i < (int)ARRAY_COUNT(expected); ++i) {
+                    if (_wcsicmp(process.szExeFile, expected[i]) == 0) found[i] = true;
+                }
+            } while (Process32NextW(snapshot, &process));
+        }
+        CloseHandle(snapshot);
+    }
+    for (i = 0; i < (int)ARRAY_COUNT(expected); ++i) if (found[i]) running++;
+
+    GetExtendedTcpTable(NULL, &table_size, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+    if (table_size > 0) table = (MIB_TCPTABLE_OWNER_PID *)malloc(table_size);
+    if (table && GetExtendedTcpTable(table, &table_size, TRUE, AF_INET,
+                                     TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR) {
+        DWORD row;
+        for (row = 0; row < table->dwNumEntries; ++row) {
+            if (ntohs((u_short)table->table[row].dwLocalPort) == 6001) {
+                port_listening = true;
+                break;
+            }
+        }
+    }
+    free(table);
+
+    result->ok = running == (int)ARRAY_COUNT(expected) && port_listening;
+    swprintf_s(result->value, ARRAY_COUNT(result->value), L"%ls  \x00B7  %d/4 components",
+               result->ok ? L"Healthy" : (running > 0 ? L"Degraded" : L"Stopped"), running);
+    swprintf_s(result->detail, ARRAY_COUNT(result->detail),
+               L"UI %ls  \x00B7  Maria %ls  \x00B7  Core %ls  \x00B7  elevation %ls  \x00B7  :6001 %ls",
+               found[0] ? L"up" : L"down", found[1] ? L"up" : L"down",
+               found[2] ? L"up" : L"down", found[3] ? L"up" : L"down",
+               port_listening ? L"open" : L"closed");
+}
+
 static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
     LiveCardRequest *request = (LiveCardRequest *)parameter;
     LiveCardResult *result = (LiveCardResult *)calloc(1, sizeof(LiveCardResult));
@@ -1377,6 +1431,7 @@ static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
         request->target = NULL;
         if (_wcsicmp(result->type, L"ping") == 0) run_ping_check(result);
         else if (_wcsicmp(result->type, L"storage") == 0) run_storage_check(result);
+        else if (_wcsicmp(result->type, L"optonav-health") == 0) run_optonav_health_check(result);
         else run_event_check(result);
         if (!PostMessageW(request->hwnd, WM_APP_LIVE_CARD_UPDATED, 0, (LPARAM)result)) {
             free(result->type);
@@ -1460,8 +1515,9 @@ static void sample_live_card_states(AppState *app) {
     for (i = 0; i < app->live_card_count; ++i) {
         LiveCardState *state = &app->live_cards[i];
         if (_wcsicmp(state->type, L"ping") == 0 || _wcsicmp(state->type, L"events") == 0 ||
-            _wcsicmp(state->type, L"storage") == 0) {
-            if (!state->fetching && (!state->ready || state->cycles_since_refresh >= 30)) {
+            _wcsicmp(state->type, L"storage") == 0 || _wcsicmp(state->type, L"optonav-health") == 0) {
+            int refresh_cycles = _wcsicmp(state->type, L"optonav-health") == 0 ? 5 : 30;
+            if (!state->fetching && (!state->ready || state->cycles_since_refresh >= refresh_cycles)) {
                 state->cycles_since_refresh = 0;
                 start_live_card_fetch(app, state);
             } else if (state->ready && !state->fetching) {
@@ -1618,6 +1674,47 @@ static bool entry_is_live_card(const Entry *entry) {
     return entry && is_live_card_type(entry->card_type);
 }
 
+static bool entry_is_prompt(const Entry *entry) {
+    return entry && entry->card_type && _wcsicmp(entry->card_type, L"prompt") == 0;
+}
+
+static bool entry_is_split(const Entry *entry) {
+    return entry && entry->card_type && _wcsicmp(entry->card_type, L"split") == 0;
+}
+
+static bool entry_is_toggle_service(const Entry *entry) {
+    return entry && entry->card_type && _wcsicmp(entry->card_type, L"toggle-service") == 0;
+}
+
+static bool entry_is_toggle_process(const Entry *entry) {
+    return entry && entry->card_type && _wcsicmp(entry->card_type, L"toggle-process") == 0;
+}
+
+static bool query_service_running(const wchar_t *service_name, bool *known) {
+    SC_HANDLE manager;
+    SC_HANDLE service;
+    SERVICE_STATUS_PROCESS status;
+    DWORD needed = 0;
+    bool running = false;
+    if (known) *known = false;
+    if (!service_name || !service_name[0]) return false;
+    manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager) return false;
+    service = OpenServiceW(manager, service_name, SERVICE_QUERY_STATUS);
+    if (service) {
+        memset(&status, 0, sizeof(status));
+        if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (LPBYTE)&status,
+                                 sizeof(status), &needed)) {
+            if (known) *known = true;
+            running = status.dwCurrentState == SERVICE_RUNNING ||
+                      status.dwCurrentState == SERVICE_START_PENDING;
+        }
+        CloseServiceHandle(service);
+    }
+    CloseServiceHandle(manager);
+    return running;
+}
+
 static const wchar_t *monitor_launch_target(const Entry *entry) {
     if (!entry_is_monitor(entry)) return NULL;
     if (_wcsicmp(entry->card_type, L"cpu") == 0 ||
@@ -1646,7 +1743,8 @@ static bool app_has_monitor_cards(const AppState *app) {
     int i;
     for (i = 0; i < app->entries.count; ++i) {
         if (entry_is_monitor(&app->entries.items[i]) || entry_is_process(&app->entries.items[i]) ||
-            entry_is_live_card(&app->entries.items[i])) return true;
+            entry_is_live_card(&app->entries.items[i]) || entry_is_toggle_service(&app->entries.items[i]) ||
+            entry_is_toggle_process(&app->entries.items[i])) return true;
     }
     return false;
 }
@@ -1657,7 +1755,8 @@ static void invalidate_visible_monitor_cards(AppState *app) {
         int category_index;
         RECT rect;
         if (!entry_is_monitor(&app->entries.items[i]) && !entry_is_process(&app->entries.items[i]) &&
-            !entry_is_live_card(&app->entries.items[i])) continue;
+            !entry_is_live_card(&app->entries.items[i]) && !entry_is_toggle_service(&app->entries.items[i]) &&
+            !entry_is_toggle_process(&app->entries.items[i])) continue;
         category_index = find_category_index(app, entry_category_name(&app->entries.items[i]));
         if (category_index >= 0 && app->categories[category_index].collapsed) continue;
         rect = app->cards[i].rect;
@@ -2780,6 +2879,12 @@ static void launch_entry_async(const Entry *entry) {
     copy->script_file = wcsdup_local(entry->script_file);
     copy->rss_url = wcsdup_local(entry->rss_url);
     copy->card_type = wcsdup_local(entry->card_type);
+    copy->prompt_label = wcsdup_local(entry->prompt_label);
+    copy->prompt_default = wcsdup_local(entry->prompt_default);
+    copy->primary_label = wcsdup_local(entry->primary_label);
+    copy->secondary_label = wcsdup_local(entry->secondary_label);
+    copy->secondary_command = wcsdup_local(entry->secondary_command);
+    copy->secondary_arguments = wcsdup_local(entry->secondary_arguments);
     copy->script_count = entry->script_count;
     copy->run_hidden = entry->run_hidden;
     copy->keep_open = entry->keep_open;
@@ -3142,6 +3247,7 @@ static void draw_live_card_content(HDC hdc, AppState *app, const Entry *entry,
     else if (_wcsicmp(entry->card_type, L"wifi") == 0) footer = L"\x25B6 Click to open Wi-Fi settings";
     else if (_wcsicmp(entry->card_type, L"storage") == 0) footer = L"\x25B6 Click to open this location";
     else if (_wcsicmp(entry->card_type, L"events") == 0) footer = L"\x25B6 Click to open Event Viewer";
+    else if (_wcsicmp(entry->card_type, L"optonav-health") == 0) footer = L"\x25B6 Click to refresh stack health";
     draw_text_line(hdc, value, value_rect, app->font_card_title,
                    ghosted ? app->colors.text_muted : value_color,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -3151,6 +3257,55 @@ static void draw_live_card_content(HDC hdc, AppState *app, const Entry *entry,
     draw_text_line(hdc, footer, footer_rect, app->font_small,
                    ghosted ? app->colors.border : app->colors.text_muted,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+static void draw_toggle_card_content(HDC hdc, AppState *app, const Entry *entry,
+                                     RECT card_rect, int title_h, bool ghosted) {
+    bool known = true;
+    bool enabled = false;
+    wchar_t detail[384];
+    const wchar_t *value;
+    const wchar_t *footer;
+    COLORREF value_color;
+    RECT value_rect = {card_rect.left + CARD_PAD, card_rect.top + CARD_PAD + title_h + 12,
+                       card_rect.right - CARD_PAD, card_rect.top + CARD_PAD + title_h + 38};
+    RECT detail_rect = {card_rect.left + CARD_PAD, value_rect.bottom + 4,
+                        card_rect.right - CARD_PAD, value_rect.bottom + 24};
+    RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 18,
+                        card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
+    if (entry_is_toggle_service(entry)) {
+        enabled = query_service_running(entry->command, &known);
+        swprintf_s(detail, ARRAY_COUNT(detail), L"Windows service: %ls",
+                   entry->command && entry->command[0] ? entry->command : L"(not configured)");
+    } else {
+        ProcessState *state = find_process_state(app, entry->command, false);
+        enabled = state && state->running;
+        known = entry->command && entry->command[0];
+        swprintf_s(detail, ARRAY_COUNT(detail), L"Application: %ls",
+                   entry->command && entry->command[0] ? entry->command : L"(not configured)");
+    }
+    value = !known ? L"Unavailable" : (enabled ? L"On" : L"Off");
+    footer = !known ? L"Check the configured target" : (enabled ? L"\x25B6 Click to turn off" : L"\x25B6 Click to turn on");
+    value_color = !known ? app->colors.text_muted : (enabled ? RGB(0x4A, 0xDE, 0x80) : RGB(0xF8, 0x71, 0x71));
+    draw_text_line(hdc, value, value_rect, app->font_card_title,
+                   ghosted ? app->colors.text_muted : value_color,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    draw_text_line(hdc, detail, detail_rect, app->font_small,
+                   ghosted ? app->colors.border : app->colors.text_prim,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    draw_text_line(hdc, footer, footer_rect, app->font_small,
+                   ghosted ? app->colors.border : app->colors.text_muted,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+static RECT split_secondary_rect(const AppState *app, int index) {
+    RECT rect = {0, 0, 0, 0};
+    if (!app || index < 0 || index >= app->entries.count || !entry_is_split(&app->entries.items[index])) return rect;
+    rect = app->cards[index].rect;
+    rect.top = rect.bottom - 30;
+    rect.left = (rect.left + rect.right) / 2;
+    OffsetRect(&rect, 0, HEADER_H - app->scroll_y);
+    return rect;
 }
 
 static void draw_live_status_content(HDC hdc, AppState *app, const Entry *entry,
@@ -3342,6 +3497,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         bool is_monitor = entry_is_monitor(entry);
         bool is_live_status = entry_is_website(entry) || entry_is_process(entry);
         bool is_live_card = entry_is_live_card(entry);
+        bool is_toggle = entry_is_toggle_service(entry) || entry_is_toggle_process(entry);
         RssState *rss = is_rss ? find_rss_state(app, entry->rss_url) : NULL;
         int entry_category_index = find_category_index(app, entry_category_name(entry));
         HICON icon = get_entry_icon(app, entry);
@@ -3470,6 +3626,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             SelectClipRgn(memdc, NULL);
             continue;
         }
+        if (is_toggle) {
+            draw_toggle_card_content(memdc, app, entry, card_rect, title_h, is_category_ghosted);
+            SelectClipRgn(memdc, NULL);
+            continue;
+        }
         if (is_rss) {
             if (rss && rss->count > 0 && rss->current >= 0 && rss->current < rss->count) {
                 description_text = rss->titles[rss->current];
@@ -3483,6 +3644,10 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         } else {
             build_command_text(entry, cmd_text, ARRAY_COUNT(cmd_text));
             build_dir_text(entry, dir_text, ARRAY_COUNT(dir_text));
+            if (entry_is_prompt(entry)) {
+                swprintf_s(dir_text, ARRAY_COUNT(dir_text), L"Prompt: %ls",
+                           entry->prompt_label && entry->prompt_label[0] ? entry->prompt_label : L"Enter a value");
+            }
         }
 
         content_top = card_rect.top + CARD_PAD + title_h + 8;
@@ -3522,7 +3687,32 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                                     app->font_mono, is_category_ghosted ? app->colors.text_muted : app->colors.text_mono,
                                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         }
-        {
+        if (entry_is_split(entry)) {
+            RECT bar = {card_rect.left + CARD_PAD, card_rect.bottom - 30,
+                        card_rect.right - CARD_PAD, card_rect.bottom - 6};
+            RECT primary = bar;
+            RECT secondary = bar;
+            HPEN pen = CreatePen(PS_SOLID, 1, app->colors.border);
+            HGDIOBJ old_pen = SelectObject(memdc, pen);
+            primary.right = (bar.left + bar.right) / 2;
+            secondary.left = primary.right;
+            MoveToEx(memdc, bar.left, bar.top, NULL);
+            LineTo(memdc, bar.right, bar.top);
+            MoveToEx(memdc, primary.right, bar.top, NULL);
+            LineTo(memdc, primary.right, bar.bottom);
+            SelectObject(memdc, old_pen);
+            DeleteObject(pen);
+            draw_text_line(memdc,
+                           entry->primary_label && entry->primary_label[0] ? entry->primary_label : L"Run",
+                           primary, app->font_small,
+                           is_category_ghosted ? app->colors.border : app->colors.text_prim,
+                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text_line(memdc,
+                           entry->secondary_label && entry->secondary_label[0] ? entry->secondary_label : L"More",
+                           secondary, app->font_small,
+                           is_category_ghosted ? app->colors.border : app->colors.accent_hov,
+                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        } else {
             wchar_t dir_line[540];
             swprintf(dir_line, ARRAY_COUNT(dir_line), L"\x25B6 %ls", dir_text);
             draw_text_line(memdc, dir_line, (RECT){card_rect.left + CARD_PAD, dir_top, card_rect.right - CARD_PAD, dir_top + dir_h},
@@ -5559,6 +5749,12 @@ static void duplicate_entry_at(AppState *app, int index) {
     copy.script_file = wcsdup_local(src->script_file ? src->script_file : L"");
     copy.rss_url = wcsdup_local(src->rss_url ? src->rss_url : L"");
     copy.card_type = wcsdup_local(src->card_type ? src->card_type : L"");
+    copy.prompt_label = wcsdup_local(src->prompt_label ? src->prompt_label : L"");
+    copy.prompt_default = wcsdup_local(src->prompt_default ? src->prompt_default : L"");
+    copy.primary_label = wcsdup_local(src->primary_label ? src->primary_label : L"");
+    copy.secondary_label = wcsdup_local(src->secondary_label ? src->secondary_label : L"");
+    copy.secondary_command = wcsdup_local(src->secondary_command ? src->secondary_command : L"");
+    copy.secondary_arguments = wcsdup_local(src->secondary_arguments ? src->secondary_arguments : L"");
     copy.run_hidden = src->run_hidden;
     copy.keep_open = src->keep_open;
     copy.elevated = src->elevated;
@@ -5577,7 +5773,9 @@ static void duplicate_entry_at(AppState *app, int index) {
         }
     }
     if (!copy.category || !copy.title || !copy.description || !copy.command || !copy.arguments ||
-        !copy.working_directory || !copy.script_file || !copy.rss_url || !copy.card_type) {
+        !copy.working_directory || !copy.script_file || !copy.rss_url || !copy.card_type ||
+        !copy.prompt_label || !copy.prompt_default || !copy.primary_label || !copy.secondary_label ||
+        !copy.secondary_command || !copy.secondary_arguments) {
         free_entry(&copy);
         show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
         return;
@@ -5697,10 +5895,162 @@ static void start_or_restart_process_card(AppState *app, HWND hwnd, int index) {
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
-static void launch_card_at(AppState *app, HWND hwnd, int index) {
+static wchar_t *replace_input_tokens(const wchar_t *source, const wchar_t *input) {
+    static const wchar_t token[] = L"{input}";
+    const wchar_t *cursor;
+    size_t source_len;
+    size_t input_len;
+    size_t token_len = ARRAY_COUNT(token) - 1;
+    size_t count = 0;
+    size_t result_len;
+    wchar_t *result;
+    wchar_t *out;
+    if (!source) source = L"";
+    if (!input) input = L"";
+    source_len = wcslen(source);
+    input_len = wcslen(input);
+    cursor = source;
+    while ((cursor = wcsstr(cursor, token)) != NULL) {
+        count++;
+        cursor += token_len;
+    }
+    result_len = source_len + count * input_len - count * token_len;
+    result = (wchar_t *)calloc(result_len + 1, sizeof(wchar_t));
+    if (!result) return NULL;
+    cursor = source;
+    out = result;
+    while (true) {
+        const wchar_t *match = wcsstr(cursor, token);
+        size_t prefix = match ? (size_t)(match - cursor) : wcslen(cursor);
+        memcpy(out, cursor, prefix * sizeof(wchar_t));
+        out += prefix;
+        if (!match) break;
+        memcpy(out, input, input_len * sizeof(wchar_t));
+        out += input_len;
+        cursor = match + token_len;
+    }
+    *out = L'\0';
+    return result;
+}
+
+static void launch_prompt_card(AppState *app, HWND hwnd, Entry *entry) {
+    wchar_t *input;
+    Entry action;
+    wchar_t *command = NULL;
+    wchar_t *arguments = NULL;
+    wchar_t **lines = NULL;
+    int i;
+    input = prompt_text_dialog(hwnd, &app->colors,
+                               entry->title && entry->title[0] ? entry->title : L"Card Input",
+                               entry->prompt_label && entry->prompt_label[0] ? entry->prompt_label : L"Enter a value:",
+                               entry->prompt_default && entry->prompt_default[0] ? entry->prompt_default : NULL);
+    if (!input) return;
+    command = replace_input_tokens(entry->command, input);
+    arguments = replace_input_tokens(entry->arguments, input);
+    if (entry->script_count > 0) {
+        lines = (wchar_t **)calloc((size_t)entry->script_count, sizeof(wchar_t *));
+        if (lines) {
+            for (i = 0; i < entry->script_count; ++i) {
+                lines[i] = replace_input_tokens(entry->script_lines[i], input);
+                if (!lines[i]) break;
+            }
+            if (i != entry->script_count) {
+                while (i-- > 0) free(lines[i]);
+                free(lines);
+                lines = NULL;
+            }
+        }
+    }
+    free(input);
+    if (!command || !arguments || (entry->script_count > 0 && !lines)) goto cleanup;
+    action = *entry;
+    action.command = command;
+    action.arguments = arguments;
+    action.script_lines = lines;
+    action.card_type = L"";
+    action.rss_url = L"";
+    launch_entry_async(&action);
+cleanup:
+    if (lines) {
+        for (i = 0; i < entry->script_count; ++i) free(lines[i]);
+        free(lines);
+    }
+    free(command);
+    free(arguments);
+}
+
+static void launch_split_secondary(Entry *entry) {
+    Entry action;
+    if (!entry->secondary_command || !entry->secondary_command[0]) {
+        show_error_box(L"LaunchBox", L"This split card has no secondary command configured.");
+        return;
+    }
+    action = *entry;
+    action.command = entry->secondary_command;
+    action.arguments = entry->secondary_arguments ? entry->secondary_arguments : L"";
+    action.script_lines = NULL;
+    action.script_count = 0;
+    action.script_file = L"";
+    action.rss_url = L"";
+    action.card_type = L"";
+    launch_entry_async(&action);
+}
+
+static void toggle_service_card(Entry *entry) {
+    bool known = false;
+    bool running = query_service_running(entry->command, &known);
+    wchar_t args[640];
+    Entry action;
+    if (!known) {
+        show_error_box(L"LaunchBox", L"The configured Windows service could not be found.");
+        return;
+    }
+    swprintf_s(args, ARRAY_COUNT(args), L"%ls \"%ls\"", running ? L"stop" : L"start", entry->command);
+    action = *entry;
+    action.command = L"sc.exe";
+    action.arguments = args;
+    action.script_lines = NULL;
+    action.script_count = 0;
+    action.script_file = L"";
+    action.rss_url = L"";
+    action.card_type = L"";
+    action.run_hidden = true;
+    launch_entry_async(&action);
+}
+
+static void toggle_process_card(AppState *app, Entry *entry) {
+    ProcessState *state = find_process_state(app, entry->command, true);
+    sample_process_state(app, state);
+    if (state && state->running) {
+        if (!stop_monitored_processes(entry)) {
+            show_error_box(L"LaunchBox", L"The application could not be stopped. It may require administrator rights.");
+        }
+    } else {
+        launch_entry_async(entry);
+    }
+}
+
+static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_action) {
     Entry *entry;
     if (!app || index < 0 || index >= app->entries.count) return;
     entry = &app->entries.items[index];
+    if (entry_is_toggle_service(entry) || entry_is_toggle_process(entry)) {
+        bool known = true;
+        bool on = entry_is_toggle_service(entry)
+            ? query_service_running(entry->command, &known)
+            : (find_process_state(app, entry->command, false) && find_process_state(app, entry->command, false)->running);
+        if (entry->confirm_before_launch) {
+            wchar_t message[320];
+            swprintf_s(message, ARRAY_COUNT(message), L"Turn %ls \"%ls\"?", on ? L"off" : L"on", entry->title);
+            if (!show_confirm_dialog(hwnd, &app->colors, L"Confirm Toggle", message)) return;
+        }
+        if (known) {
+            if (entry_is_toggle_service(entry)) toggle_service_card(entry);
+            else toggle_process_card(app, entry);
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return;
+    }
     if (entry_is_website(entry)) {
         HINSTANCE result = ShellExecuteW(hwnd, L"open", entry->command, NULL, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)result <= 32) show_error_box(L"LaunchBox Error", L"Failed to open the monitored website.");
@@ -5712,11 +6062,13 @@ static void launch_card_at(AppState *app, HWND hwnd, int index) {
     }
     if (entry_is_live_card(entry)) {
         HINSTANCE result = (HINSTANCE)33;
-        if (_wcsicmp(entry->card_type, L"ping") == 0) {
+        if (_wcsicmp(entry->card_type, L"ping") == 0 ||
+            _wcsicmp(entry->card_type, L"optonav-health") == 0) {
             LiveCardState *state = find_live_card_state(app, entry->card_type, entry->command, true);
             if (state && !state->fetching) {
                 state->ready = false;
-                wcscpy_s(state->value, ARRAY_COUNT(state->value), L"Checking host...");
+                wcscpy_s(state->value, ARRAY_COUNT(state->value),
+                          _wcsicmp(entry->card_type, L"optonav-health") == 0 ? L"Checking OptoNav..." : L"Checking host...");
                 start_live_card_fetch(app, state);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -5785,7 +6137,9 @@ static void launch_card_at(AppState *app, HWND hwnd, int index) {
     KillTimer(hwnd, 1);
     SetTimer(hwnd, 1, CARD_FLASH_MS, NULL);
     InvalidateRect(hwnd, NULL, FALSE);
-    launch_entry_async(entry);
+    if (entry_is_prompt(entry)) launch_prompt_card(app, hwnd, entry);
+    else if (entry_is_split(entry) && secondary_action) launch_split_secondary(entry);
+    else launch_entry_async(entry);
 }
 
 static void search_update_match(AppState *app) {
@@ -6349,7 +6703,11 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 save_window_size(app);
                 InvalidateRect(hwnd, NULL, FALSE);
             } else if (pressed_card >= 0 && pressed_card == hit_card) {
-                launch_card_at(app, hwnd, pressed_card);
+                {
+                    RECT secondary_rect = split_secondary_rect(app, pressed_card);
+                    bool secondary = !IsRectEmpty(&secondary_rect) && point_in_rect_xy(secondary_rect, x, y);
+                    launch_card_at(app, hwnd, pressed_card, secondary);
+                }
             } else if (fire_collapse_all) {
                 perform_footer_click(app, 1);
             } else if (fire_edit) {
@@ -6537,7 +6895,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     int match = app->search_match_card;
                     search_end(app);
                     InvalidateRect(hwnd, NULL, FALSE);
-                    if (match >= 0) launch_card_at(app, hwnd, match);
+                    if (match >= 0) launch_card_at(app, hwnd, match, false);
                     return 0;
                 }
                 if (wParam == VK_BACK) {
@@ -6562,7 +6920,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if ((wParam == VK_RETURN || wParam == VK_SPACE) && app->hover_card >= 0) {
-                launch_card_at(app, hwnd, app->hover_card);
+                launch_card_at(app, hwnd, app->hover_card, false);
                 return 0;
             }
             if (wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {

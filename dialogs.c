@@ -847,30 +847,36 @@ int show_context_menu(HWND owner, const Palette *colors, int screen_x, int scree
 }
 
 enum {
-    FORM_W = 480,
-    FORM_LABEL_W = 100,
+    FORM_W = 560,
+    FORM_LABEL_W = 130,
     FORM_FIELD_H = 22,
     FORM_ROW_GAP = 6,
     FORM_PAD = 16,
-    FORM_SCRIPT_H = 110,
+    FORM_SCRIPT_H = 96,
     FORM_HELP_H = 34,
     FORM_CHECK_H = 20,
     FORM_CHECK_BOX = 14,
     FORM_BTN_W = 90,
     FORM_BTN_H = 26,
-    FORM_FIELD_COUNT = 8,
+    FORM_FIELD_COUNT = 14,
     FORM_CHECK_COUNT = 4,
     FORM_RSS_URL_INDEX = 5,
     FORM_CARD_TYPE_INDEX = 6,
-    FORM_CATEGORY_INDEX = 7,
+    FORM_PROMPT_LABEL_INDEX = 7,
+    FORM_PROMPT_DEFAULT_INDEX = 8,
+    FORM_PRIMARY_LABEL_INDEX = 9,
+    FORM_SECONDARY_LABEL_INDEX = 10,
+    FORM_SECONDARY_COMMAND_INDEX = 11,
+    FORM_SECONDARY_ARGUMENTS_INDEX = 12,
+    FORM_CATEGORY_INDEX = 13,
 };
 
 enum {
     IDC_FORM_FIELD_BASE = 700,
-    IDC_FORM_SCRIPT = 710,
-    IDC_FORM_CHECK_BASE = 711,
-    IDC_FORM_SAVE = 720,
-    IDC_FORM_CANCEL = 721,
+    IDC_FORM_SCRIPT = 730,
+    IDC_FORM_CHECK_BASE = 731,
+    IDC_FORM_SAVE = 740,
+    IDC_FORM_CANCEL = 741,
 };
 
 typedef struct {
@@ -994,7 +1000,12 @@ static const wchar_t *const g_card_type_labels[] = {
     L"Battery Status",
     L"Wi-Fi Status",
     L"Storage Free",
-    L"Event Log Summary"
+    L"Event Log Summary",
+    L"OptoNav Stack Health",
+    L"Prompt Action",
+    L"Split Action",
+    L"Service Toggle",
+    L"Application Toggle"
 };
 
 static const wchar_t *const g_card_type_values[] = {
@@ -1011,7 +1022,12 @@ static const wchar_t *const g_card_type_values[] = {
     L"battery",
     L"wifi",
     L"storage",
-    L"events"
+    L"events",
+    L"optonav-health",
+    L"prompt",
+    L"split",
+    L"toggle-service",
+    L"toggle-process"
 };
 
 static bool entry_form_is_monitor_type(const wchar_t *card_type) {
@@ -1028,7 +1044,12 @@ static bool entry_form_is_monitor_type(const wchar_t *card_type) {
            _wcsicmp(card_type, L"battery") == 0 ||
            _wcsicmp(card_type, L"wifi") == 0 ||
            _wcsicmp(card_type, L"storage") == 0 ||
-           _wcsicmp(card_type, L"events") == 0);
+           _wcsicmp(card_type, L"events") == 0 ||
+           _wcsicmp(card_type, L"optonav-health") == 0 ||
+           _wcsicmp(card_type, L"prompt") == 0 ||
+           _wcsicmp(card_type, L"split") == 0 ||
+           _wcsicmp(card_type, L"toggle-service") == 0 ||
+           _wcsicmp(card_type, L"toggle-process") == 0);
 }
 
 static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
@@ -1036,7 +1057,7 @@ static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int
     int selected = -1;
     HWND combo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-                                  x, y, w, FORM_FIELD_H * 12,
+                                  x, y, w, FORM_FIELD_H * ((int)ARRAYSIZE(g_card_type_labels) + 1),
                                   hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
     fs->field_edits[FORM_CARD_TYPE_INDEX] = combo;
     SendMessageW(combo, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
@@ -1085,11 +1106,89 @@ static void entry_form_update_type_help(EntryFormState *fs) {
         help = L"Displays charge, power source, and estimated runtime. Click opens power settings.";
     } else if (_wcsicmp(type, L"wifi") == 0) {
         help = L"Displays the connected network, signal quality, and link rates. Click opens Wi-Fi settings.";
+    } else if (_wcsicmp(type, L"optonav-health") == 0) {
+        command_label = L"Health target:";
+        help = L"Checks OptoNav UI, Maria, Core Controller, elevation service, and port 6001. Click refreshes.";
+    } else if (_wcsicmp(type, L"prompt") == 0) {
+        help = L"Shows a native prompt, then replaces every {input} token in Command, Arguments, and embedded script lines.";
+    } else if (_wcsicmp(type, L"split") == 0) {
+        help = L"Adds two action buttons. Primary uses Command/Arguments; secondary uses the fields below.";
+    } else if (_wcsicmp(type, L"toggle-service") == 0) {
+        command_label = L"Service name:";
+        help = L"Shows a Windows service state and starts or stops it when clicked. Admin cards elevate through sc.exe.";
+    } else if (_wcsicmp(type, L"toggle-process") == 0) {
+        command_label = L"Application:";
+        help = L"Shows an application state. Click starts it when stopped or stops it when running.";
     } else if (type[0]) {
         help = L"Built-in live card. Command controls the application opened when the card is clicked.";
     }
     if (fs->field_label_windows[2]) SetWindowTextW(fs->field_label_windows[2], command_label);
     if (fs->type_help) SetWindowTextW(fs->type_help, help);
+}
+
+static bool entry_form_field_is_visible(const EntryFormState *fs, int index) {
+    const wchar_t *type = entry_form_selected_card_type(fs);
+    if (index == FORM_RSS_URL_INDEX) return type[0] == L'\0';
+    if (index >= FORM_PROMPT_LABEL_INDEX && index <= FORM_PROMPT_DEFAULT_INDEX) {
+        return _wcsicmp(type, L"prompt") == 0;
+    }
+    if (index >= FORM_PRIMARY_LABEL_INDEX && index <= FORM_SECONDARY_ARGUMENTS_INDEX) {
+        return _wcsicmp(type, L"split") == 0;
+    }
+    return true;
+}
+
+static void entry_form_layout_controls(HWND hwnd, EntryFormState *fs) {
+    int y = FORM_PAD;
+    int field_w = FORM_W - FORM_PAD - FORM_LABEL_W - FORM_PAD;
+    int i;
+    RECT window_rect;
+    RECT client_rect;
+    int nonclient_w;
+    int nonclient_h;
+
+    for (i = 0; i < FORM_FIELD_COUNT; ++i) {
+        bool visible = entry_form_field_is_visible(fs, i);
+        int control_h = FORM_FIELD_H;
+        ShowWindow(fs->field_label_windows[i], visible ? SW_SHOW : SW_HIDE);
+        ShowWindow(fs->field_edits[i], visible ? SW_SHOW : SW_HIDE);
+        if (!visible) continue;
+        if (i == FORM_CARD_TYPE_INDEX) {
+            control_h = FORM_FIELD_H * ((int)ARRAYSIZE(g_card_type_labels) + 1);
+        } else if (i == FORM_CATEGORY_INDEX) {
+            control_h = FORM_FIELD_H * 8;
+        }
+        SetWindowPos(fs->field_label_windows[i], NULL, FORM_PAD, y + 3,
+                     FORM_LABEL_W, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(fs->field_edits[i], NULL, FORM_PAD + FORM_LABEL_W, y,
+                     field_w, control_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        y += FORM_FIELD_H + FORM_ROW_GAP;
+    }
+
+    SetWindowPos(fs->type_help, NULL, FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_HELP_H,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    y += FORM_HELP_H + FORM_ROW_GAP;
+    SetWindowPos(fs->script_edit, NULL, FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_SCRIPT_H,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    y += FORM_SCRIPT_H + FORM_ROW_GAP;
+    for (i = 0; i < FORM_CHECK_COUNT; ++i) {
+        SetWindowPos(fs->checks[i], NULL, FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_CHECK_H,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        y += FORM_CHECK_H + FORM_ROW_GAP;
+    }
+    SetWindowPos(fs->btn_save, NULL, FORM_W - 2 * (FORM_BTN_W + 12), y,
+                 FORM_BTN_W, FORM_BTN_H, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(fs->btn_cancel, NULL, FORM_W - (FORM_BTN_W + 12), y,
+                 FORM_BTN_W, FORM_BTN_H, SWP_NOZORDER | SWP_NOACTIVATE);
+    y += FORM_BTN_H + FORM_PAD;
+
+    GetWindowRect(hwnd, &window_rect);
+    GetClientRect(hwnd, &client_rect);
+    nonclient_w = (window_rect.right - window_rect.left) - (client_rect.right - client_rect.left);
+    nonclient_h = (window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top);
+    SetWindowPos(hwnd, NULL, 0, 0, FORM_W + nonclient_w, y + nonclient_h,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(hwnd, NULL, TRUE);
 }
 
 static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
@@ -1153,6 +1252,7 @@ static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                       FORM_W - (FORM_BTN_W + 12), y, FORM_BTN_W, FORM_BTN_H,
                                       hwnd, (HMENU)(INT_PTR)IDC_FORM_CANCEL, NULL, NULL);
+    entry_form_layout_controls(hwnd, fs);
 }
 
 static void entry_form_draw_button(EntryFormState *fs, const DRAWITEMSTRUCT *dis, bool hovered) {
@@ -1282,6 +1382,7 @@ static LRESULT entry_form_handle_command(HWND hwnd, EntryFormState *fs, WPARAM w
 
     if (id == IDC_FORM_FIELD_BASE + FORM_CARD_TYPE_INDEX && HIWORD(wParam) == CBN_SELCHANGE) {
         entry_form_update_type_help(fs);
+        entry_form_layout_controls(hwnd, fs);
         return 0;
     }
 
@@ -1393,7 +1494,7 @@ static HWND entry_form_create_window(HWND owner, EntryFormState *fs) {
     x = owner_rect.left + ((owner_rect.right - owner_rect.left) - window_w) / 2;
     y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - window_h) / 2;
 
-    return CreateWindowExW(ex_style, L"LaunchBoxEntryForm", L"Edit Command", style,
+    return CreateWindowExW(ex_style, L"LaunchBoxEntryForm", L"Edit Card", style,
                             x, y, window_w, window_h, owner, NULL, GetModuleHandleW(NULL), fs);
 }
 
@@ -1470,6 +1571,12 @@ static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
     free(entry->working_directory); entry->working_directory = _wcsdup(fs->field_values[4]);
     free(entry->rss_url); entry->rss_url = _wcsdup(fs->field_values[FORM_RSS_URL_INDEX]);
     free(entry->card_type); entry->card_type = _wcsdup(fs->field_values[FORM_CARD_TYPE_INDEX]);
+    free(entry->prompt_label); entry->prompt_label = _wcsdup(fs->field_values[FORM_PROMPT_LABEL_INDEX]);
+    free(entry->prompt_default); entry->prompt_default = _wcsdup(fs->field_values[FORM_PROMPT_DEFAULT_INDEX]);
+    free(entry->primary_label); entry->primary_label = _wcsdup(fs->field_values[FORM_PRIMARY_LABEL_INDEX]);
+    free(entry->secondary_label); entry->secondary_label = _wcsdup(fs->field_values[FORM_SECONDARY_LABEL_INDEX]);
+    free(entry->secondary_command); entry->secondary_command = _wcsdup(fs->field_values[FORM_SECONDARY_COMMAND_INDEX]);
+    free(entry->secondary_arguments); entry->secondary_arguments = _wcsdup(fs->field_values[FORM_SECONDARY_ARGUMENTS_INDEX]);
     if (entry_form_is_monitor_type(entry->card_type)) {
         free(entry->rss_url);
         entry->rss_url = _wcsdup(L"");
@@ -1504,6 +1611,12 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     fs.field_labels[4] = L"Working Dir:";
     fs.field_labels[FORM_RSS_URL_INDEX] = L"RSS Feed URL:";
     fs.field_labels[FORM_CARD_TYPE_INDEX] = L"Card Type:";
+    fs.field_labels[FORM_PROMPT_LABEL_INDEX] = L"Prompt Label:";
+    fs.field_labels[FORM_PROMPT_DEFAULT_INDEX] = L"Prompt Default:";
+    fs.field_labels[FORM_PRIMARY_LABEL_INDEX] = L"Primary Label:";
+    fs.field_labels[FORM_SECONDARY_LABEL_INDEX] = L"Secondary Label:";
+    fs.field_labels[FORM_SECONDARY_COMMAND_INDEX] = L"Secondary Command:";
+    fs.field_labels[FORM_SECONDARY_ARGUMENTS_INDEX] = L"Secondary Arguments:";
     fs.field_labels[FORM_CATEGORY_INDEX] = L"Category:";
     wcsncpy_s(fs.field_values[0], ARRAYSIZE(fs.field_values[0]), entry->title ? entry->title : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[1], ARRAYSIZE(fs.field_values[1]), entry->description ? entry->description : L"", _TRUNCATE);
@@ -1514,6 +1627,18 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
               entry->rss_url ? entry->rss_url : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[FORM_CARD_TYPE_INDEX], ARRAYSIZE(fs.field_values[FORM_CARD_TYPE_INDEX]),
               entry->card_type ? entry->card_type : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_PROMPT_LABEL_INDEX], ARRAYSIZE(fs.field_values[FORM_PROMPT_LABEL_INDEX]),
+              entry->prompt_label ? entry->prompt_label : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_PROMPT_DEFAULT_INDEX], ARRAYSIZE(fs.field_values[FORM_PROMPT_DEFAULT_INDEX]),
+              entry->prompt_default ? entry->prompt_default : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_PRIMARY_LABEL_INDEX], ARRAYSIZE(fs.field_values[FORM_PRIMARY_LABEL_INDEX]),
+              entry->primary_label ? entry->primary_label : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_SECONDARY_LABEL_INDEX], ARRAYSIZE(fs.field_values[FORM_SECONDARY_LABEL_INDEX]),
+              entry->secondary_label ? entry->secondary_label : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_SECONDARY_COMMAND_INDEX], ARRAYSIZE(fs.field_values[FORM_SECONDARY_COMMAND_INDEX]),
+              entry->secondary_command ? entry->secondary_command : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_SECONDARY_ARGUMENTS_INDEX], ARRAYSIZE(fs.field_values[FORM_SECONDARY_ARGUMENTS_INDEX]),
+              entry->secondary_arguments ? entry->secondary_arguments : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[FORM_CATEGORY_INDEX], ARRAYSIZE(fs.field_values[FORM_CATEGORY_INDEX]),
               entry->category ? entry->category : L"", _TRUNCATE);
     fs.script_value = entry_form_join_script((const wchar_t *const *)entry->script_lines, entry->script_count);

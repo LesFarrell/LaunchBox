@@ -1,1 +1,472 @@
-"# LaunchBox" 
+# LaunchBox
+
+LaunchBox is a native Windows command launcher and lightweight operations dashboard. Cards can launch programs, run PowerShell, display live system information, prompt for input, expose two actions, or toggle a process or Windows service.
+
+## Getting started
+
+1. Keep `launchbox.exe` and `launchbox.json` in the same folder.
+2. Run `launchbox.exe`.
+3. Click a card to run its action.
+4. Use **New Card** or right-click an existing card and choose **Edit** to configure cards without editing JSON manually.
+
+By default, LaunchBox loads `launchbox.json` beside the executable. To use another configuration file:
+
+```powershell
+.\launchbox.exe "C:\path\to\another-config.json"
+```
+
+If the selected configuration does not exist, LaunchBox creates a minimal one. Only one LaunchBox instance runs at a time.
+
+## Building and testing
+
+Requirements:
+
+- Windows 10 or later
+- Visual Studio Build Tools or Visual Studio with **Desktop development with C++**
+- A Windows SDK containing `rc.exe`
+
+Build the executable:
+
+```powershell
+.\build_launchbox.bat
+```
+
+Run the parser tests with warnings treated as errors, then build the executable:
+
+```powershell
+.\build_launchbox.bat test
+```
+
+The output is `launchbox.exe` in the project folder.
+
+## Using the interface
+
+- Click a category header to collapse or expand it.
+- Drag a category header to reorder the whole category. A floating ghost preview follows the pointer.
+- Drag a card to reorder it or move it into another category.
+- Right-click a card to edit, duplicate, or delete it.
+- Right-click a category to add a card, rename it, choose an accent colour, reset its colour, or delete it.
+- Use **New Card** and **New Category** in the footer to add content.
+- Use **Collapse All** to reduce every category to its header.
+- Use **Edit Config** to open the active JSON file and **Reload Config** after manual changes.
+- Drop `.exe`, `.ps1`, `.bat`, or `.cmd` files onto LaunchBox to create cards. PowerShell and converted batch scripts are stored in the configuration's `scripts` folder.
+
+Keyboard controls:
+
+| Key | Action |
+|---|---|
+| `Esc` | Close LaunchBox, or cancel an active search |
+| `/`, `Ctrl+F`, or typing | Start card search |
+| `Enter` or `Space` | Launch the highlighted search/hover card |
+| `Backspace` | Remove the last search character |
+| `Delete` | Delete the hovered card after confirmation |
+
+## Creating and editing cards
+
+Open the **Edit Card** dialog through **New Card** or a card's right-click menu.
+
+Common fields:
+
+| Field | Purpose |
+|---|---|
+| **Title** | Card heading |
+| **Description** | Short explanation shown on the card |
+| **Command** | Executable, document, URI, monitor target, service name, or process path |
+| **Arguments** | Command-line arguments passed to the primary command |
+| **Working Dir** | Starting directory; relative paths are resolved from the configuration folder |
+| **RSS Feed URL** | Optional RSS/Atom source for a news card |
+| **Card Type** | Selects normal, monitor, prompt, split, toggle, or other built-in behaviour |
+| **Category** | Existing or new category name |
+| **Script** | Embedded PowerShell, one line per JSON array element when saved |
+
+Options:
+
+- **Run Hidden** hides the launched process or PowerShell window.
+- **Keep Window Open** adds `-NoExit` for visible PowerShell scripts.
+- **Requires Admin** requests elevation when the action launches.
+- **Confirm Before Launch** displays a confirmation before executing the action.
+
+The editor shows additional fields when **Prompt Action** or **Split Action** is selected.
+
+## Basic JSON card
+
+Cards are objects in the top-level JSON array:
+
+```json
+{
+  "title": "Open Services",
+  "description": "Open the Windows Services console",
+  "category": "System Tools",
+  "sortOrder": 10,
+  "command": "mmc.exe",
+  "arguments": "services.msc",
+  "script": [],
+  "scriptFile": "",
+  "rssUrl": "",
+  "cardType": "",
+  "workingDirectory": "",
+  "runHidden": false,
+  "keepOpen": false,
+  "requiresAdmin": false,
+  "confirmBeforeLaunch": false
+}
+```
+
+`sortOrder` controls card order inside a category. Dragging cards rewrites these values in increments of 10.
+
+## PowerShell cards
+
+Use `script` for embedded PowerShell:
+
+```json
+{
+  "title": "Show Computer Name",
+  "description": "Display the current computer name",
+  "category": "Diagnostics",
+  "sortOrder": 10,
+  "command": "",
+  "arguments": "",
+  "script": [
+    "Write-Host $env:COMPUTERNAME -ForegroundColor Green",
+    "Read-Host 'Press Enter to close'"
+  ],
+  "scriptFile": "",
+  "cardType": "",
+  "workingDirectory": "",
+  "runHidden": false,
+  "keepOpen": false,
+  "requiresAdmin": false,
+  "confirmBeforeLaunch": false
+}
+```
+
+Alternatively, set `scriptFile` to a filename beneath the `scripts` directory beside the active configuration. Embedded `script` content takes precedence when both are present.
+
+## Prompt cards
+
+A prompt card displays a native input dialog before launching. Every `{input}` token in `command`, `arguments`, and embedded `script` lines is replaced with the entered value.
+
+In **Edit Card**:
+
+1. Select **Prompt Action**.
+2. Fill in **Prompt Label** and optionally **Prompt Default**.
+3. Put `{input}` where the value should appear in the command, arguments, or script.
+
+Example:
+
+```json
+{
+  "title": "Trace Network Route",
+  "description": "Trace the route to a host",
+  "category": "Network",
+  "sortOrder": 10,
+  "cardType": "prompt",
+  "promptLabel": "Host or IP address:",
+  "promptDefault": "1.1.1.1",
+  "command": "cmd.exe",
+  "arguments": "/k tracert.exe {input}",
+  "script": [],
+  "scriptFile": "",
+  "workingDirectory": "",
+  "runHidden": false,
+  "keepOpen": false,
+  "requiresAdmin": false,
+  "confirmBeforeLaunch": false
+}
+```
+
+Prompt values are inserted verbatim. Treat prompt cards as trusted local tools and avoid placing `{input}` into a shell expression unless that is intentional.
+
+## Split-action cards
+
+A split card displays two buttons along its bottom edge. The rest of the card and the left button launch the primary command; the right button launches the secondary command.
+
+In **Edit Card**:
+
+1. Select **Split Action**.
+2. Configure the normal **Command** and **Arguments** for the primary action.
+3. Fill in **Primary Label**, **Secondary Label**, **Secondary Command**, and **Secondary Arguments**.
+
+Example:
+
+```json
+{
+  "title": "Project Folder",
+  "description": "Open the project or start a terminal there",
+  "category": "Developer Tools",
+  "sortOrder": 10,
+  "cardType": "split",
+  "primaryLabel": "Open Folder",
+  "secondaryLabel": "Terminal",
+  "command": "explorer.exe",
+  "arguments": "C:\\Development\\MyProject",
+  "secondaryCommand": "wt.exe",
+  "secondaryArguments": "-d C:\\Development\\MyProject",
+  "script": [],
+  "scriptFile": "",
+  "workingDirectory": "C:\\Development\\MyProject",
+  "runHidden": false,
+  "keepOpen": false,
+  "requiresAdmin": false,
+  "confirmBeforeLaunch": false
+}
+```
+
+Both actions share the card's working directory, elevation, hidden-window, and confirmation settings. Secondary actions currently launch commands rather than embedded scripts.
+
+## Toggle cards
+
+Toggle cards display a live **On** or **Off** state and reverse that state when clicked. State-changing toggle cards should normally enable **Confirm Before Launch**.
+
+### Windows service toggle
+
+Select **Service Toggle** and place the Windows service name in **Command**. Administrative services should enable **Requires Admin**.
+
+```json
+{
+  "title": "Print Spooler Toggle",
+  "description": "Start or stop the Windows Print Spooler",
+  "category": "Maintenance",
+  "sortOrder": 10,
+  "cardType": "toggle-service",
+  "command": "Spooler",
+  "arguments": "",
+  "script": [],
+  "scriptFile": "",
+  "workingDirectory": "",
+  "runHidden": true,
+  "keepOpen": false,
+  "requiresAdmin": true,
+  "confirmBeforeLaunch": true
+}
+```
+
+### Application toggle
+
+Select **Application Toggle** and put the executable name or full path in **Command**. **Arguments** are used when starting the application.
+
+```json
+{
+  "title": "Maria Service Hoster Toggle",
+  "description": "Start or stop Maria and show its state",
+  "category": "OptoNav",
+  "sortOrder": 10,
+  "cardType": "toggle-process",
+  "command": "C:\\Program Files\\OPTONAV\\maria-geo-server\\MariaServiceHoster.exe",
+  "arguments": "C:\\ProgramData\\OPTOnav\\maria-geo-server\\AppSettings.json",
+  "script": [],
+  "scriptFile": "",
+  "workingDirectory": "C:\\Program Files\\OPTONAV\\maria-geo-server",
+  "runHidden": true,
+  "keepOpen": false,
+  "requiresAdmin": false,
+  "confirmBeforeLaunch": true
+}
+```
+
+Toggle status refreshes automatically while LaunchBox is open.
+
+## OptoNav stack health
+
+Choose **OptoNav Stack Health** in the card type list or set `cardType` to `optonav-health`.
+
+The built-in health check reports:
+
+- `optonav-ui.exe`
+- `MariaServiceHoster.exe`
+- `CoreController.exe`
+- `elevation_server.exe`
+- TCP port `6001`
+
+All four processes and port 6001 must be available for the card to report **Healthy**. Click the card to refresh immediately; otherwise it refreshes automatically.
+
+```json
+{
+  "title": "OptoNav Stack Health",
+  "description": "Live health for the local OptoNav stack",
+  "category": "OptoNav",
+  "sortOrder": 10,
+  "cardType": "optonav-health",
+  "command": "OptoNav",
+  "arguments": "",
+  "script": [],
+  "scriptFile": "",
+  "workingDirectory": "",
+  "runHidden": true,
+  "keepOpen": false,
+  "requiresAdmin": false,
+  "confirmBeforeLaunch": false
+}
+```
+
+## Other built-in card types
+
+| Editor name | `cardType` | Command field meaning |
+|---|---|---|
+| Normal | `""` | Executable, document, or URI |
+| CPU Monitor | `cpu` | Not required; click opens Task Manager |
+| Memory Monitor | `memory` | Not required; click opens Task Manager |
+| Disk Monitor | `disk` | Not required; click opens Resource Monitor |
+| Network Monitor | `network` | Not required; click opens Resource Monitor |
+| GPU Monitor | `gpu` | Not required; click opens Task Manager |
+| General Status | `status` | Not required; click opens Task Manager |
+| Website Monitor | `website` | Full HTTP or HTTPS URL |
+| Application Monitor | `process` | Executable name or path |
+| Ping Monitor | `ping` | Hostname or IP address |
+| Battery Status | `battery` | Not required |
+| Wi-Fi Status | `wifi` | Not required |
+| Storage Free | `storage` | Drive or folder path |
+| Event Log Summary | `events` | Event channel such as `System` |
+
+Monitor and status cards refresh automatically. Clicking one either refreshes it or opens its associated Windows tool, depending on the type.
+
+## More ready-to-copy examples
+
+The following are minimal card objects. Insert them inside the top-level array in `launchbox.json`, separating adjacent objects with commas. LaunchBox supplies defaults for omitted optional fields and writes the complete schema the next time the card is edited.
+
+### CPU monitor
+
+```json
+{
+  "title": "CPU Usage",
+  "description": "Live processor utilisation",
+  "category": "System Status",
+  "sortOrder": 10,
+  "cardType": "cpu",
+  "command": ""
+}
+```
+
+Clicking this card opens Task Manager.
+
+### Website availability monitor
+
+```json
+{
+  "title": "Company Website",
+  "description": "Check whether the public website is responding",
+  "category": "Service Status",
+  "sortOrder": 10,
+  "cardType": "website",
+  "command": "https://www.example.com"
+}
+```
+
+The card reports response time and HTTP status. Click it to open the website.
+
+### Application monitor
+
+```json
+{
+  "title": "Notepad Status",
+  "description": "Monitor, start, or restart Notepad",
+  "category": "Applications",
+  "sortOrder": 10,
+  "cardType": "process",
+  "command": "notepad.exe",
+  "arguments": "",
+  "confirmBeforeLaunch": false
+}
+```
+
+The card displays process count, CPU, and memory usage. Click to start or restart it; right-click for explicit process controls.
+
+### Ping monitor
+
+```json
+{
+  "title": "Internet Ping",
+  "description": "Monitor connectivity to Cloudflare DNS",
+  "category": "Network Status",
+  "sortOrder": 10,
+  "cardType": "ping",
+  "command": "1.1.1.1"
+}
+```
+
+Click the card to refresh the ping immediately.
+
+### Storage monitor
+
+```json
+{
+  "title": "System Drive",
+  "description": "Display free and used space on drive C",
+  "category": "System Status",
+  "sortOrder": 20,
+  "cardType": "storage",
+  "command": "C:\\"
+}
+```
+
+Clicking the card opens the configured drive or folder.
+
+### Event log summary
+
+```json
+{
+  "title": "System Events",
+  "description": "Errors and warnings recorded during the last 24 hours",
+  "category": "System Status",
+  "sortOrder": 30,
+  "cardType": "events",
+  "command": "System"
+}
+```
+
+Use `Application` instead of `System` to monitor the Application event channel. Clicking the card opens Event Viewer.
+
+### RSS news card
+
+```json
+{
+  "title": "Technology News",
+  "description": "Cycle through recent feed headlines",
+  "category": "News",
+  "sortOrder": 10,
+  "cardType": "",
+  "command": "",
+  "rssUrl": "https://example.com/feed.xml"
+}
+```
+
+Headlines rotate automatically. Click the card to open the currently displayed article. Replace the example URL with a real RSS or Atom feed.
+
+### File-based script card
+
+Place `collect-diagnostics.ps1` in the `scripts` folder beside the active configuration, then add:
+
+```json
+{
+  "title": "Collect Diagnostics",
+  "description": "Run the reusable diagnostics script",
+  "category": "Support",
+  "sortOrder": 10,
+  "command": "",
+  "arguments": "",
+  "script": [],
+  "scriptFile": "collect-diagnostics.ps1",
+  "workingDirectory": ".",
+  "runHidden": false,
+  "keepOpen": true,
+  "requiresAdmin": false,
+  "confirmBeforeLaunch": false
+}
+```
+
+## Configuration and portability
+
+- `launchbox.json` contains card definitions.
+- `launchbox_window.ini` stores window size, category order, collapse state, colours, and category font size.
+- The `scripts` directory belongs beside the active configuration file, not necessarily beside the executable.
+- Relative working directories are resolved from the active configuration file's folder.
+- File-based script references are relative, allowing the configuration and scripts folder to be moved together.
+- Editing, dragging, duplicating, or deleting cards can rewrite the JSON file. Keep it under version control or retain a backup.
+
+## Safety notes
+
+- Review scripts and commands before running them.
+- Use **Confirm Before Launch** for destructive, disruptive, or security-sensitive actions.
+- Use **Requires Admin** only when elevation is genuinely needed.
+- A hidden card can still make system changes; hiding the window is not a security boundary.
+- Prompt input is trusted text and may become part of a command line or PowerShell script.
