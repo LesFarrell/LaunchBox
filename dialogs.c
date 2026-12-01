@@ -865,6 +865,10 @@ enum {
     FORM_CHECK_BOX = 14,
     FORM_BTN_W = 90,
     FORM_BTN_H = 26,
+    FORM_SOUND_FIELD_COUNT = 3,
+    FORM_SOUND_BROWSE_W = 66,
+    FORM_SOUND_PLAY_W = 46,
+    FORM_SOUND_BUTTON_GAP = 4,
     FORM_FIELD_COUNT = 17,
     FORM_CHECK_COUNT = 4,
     FORM_RSS_URL_INDEX = 5,
@@ -897,8 +901,8 @@ typedef struct {
     const wchar_t *field_labels[FORM_FIELD_COUNT];
     HWND field_label_windows[FORM_FIELD_COUNT];
     HWND field_edits[FORM_FIELD_COUNT];
-    HWND sound_browse_buttons[3];
-    HWND sound_play_buttons[3];
+    HWND sound_browse_buttons[FORM_SOUND_FIELD_COUNT];
+    HWND sound_play_buttons[FORM_SOUND_FIELD_COUNT];
     wchar_t field_values[FORM_FIELD_COUNT][512];
     const wchar_t *const *category_names;
     int category_count;
@@ -1001,73 +1005,41 @@ static void entry_form_create_category_combo(HWND hwnd, EntryFormState *fs, int 
     SetWindowTextW(fs->field_edits[FORM_CATEGORY_INDEX], fs->field_values[FORM_CATEGORY_INDEX]);
 }
 
-static const wchar_t *const g_card_type_labels[] = {
-    L"Normal",
-    L"CPU Monitor",
-    L"Memory Monitor",
-    L"Disk Monitor",
-    L"Network Monitor",
-    L"Website Monitor",
-    L"Application Monitor",
-    L"General Status",
-    L"Ping Monitor",
-    L"GPU Monitor",
-    L"Battery Status",
-    L"Wi-Fi Status",
-    L"Storage Free",
-    L"Event Log Summary",
-    L"OptoNav Stack Health",
-    L"Prompt Action",
-    L"Split Action",
-    L"Service Toggle",
-    L"Application Toggle",
-    L"Sound Only"
+typedef struct {
+    const wchar_t *label;
+    const wchar_t *value;
+} CardTypeOption;
+
+static const CardTypeOption g_card_types[] = {
+    { L"Normal", L"" },
+    { L"CPU Monitor", L"cpu" },
+    { L"Memory Monitor", L"memory" },
+    { L"Disk Monitor", L"disk" },
+    { L"Network Monitor", L"network" },
+    { L"Website Monitor", L"website" },
+    { L"Application Monitor", L"process" },
+    { L"General Status", L"status" },
+    { L"Ping Monitor", L"ping" },
+    { L"GPU Monitor", L"gpu" },
+    { L"Battery Status", L"battery" },
+    { L"Wi-Fi Status", L"wifi" },
+    { L"Storage Free", L"storage" },
+    { L"Event Log Summary", L"events" },
+    { L"OptoNav Stack Health", L"optonav-health" },
+    { L"Prompt Action", L"prompt" },
+    { L"Split Action", L"split" },
+    { L"Service Toggle", L"toggle-service" },
+    { L"Application Toggle", L"toggle-process" },
+    { L"Sound Only", L"sound" },
 };
 
-static const wchar_t *const g_card_type_values[] = {
-    L"",
-    L"cpu",
-    L"memory",
-    L"disk",
-    L"network",
-    L"website",
-    L"process",
-    L"status",
-    L"ping",
-    L"gpu",
-    L"battery",
-    L"wifi",
-    L"storage",
-    L"events",
-    L"optonav-health",
-    L"prompt",
-    L"split",
-    L"toggle-service",
-    L"toggle-process",
-    L"sound"
-};
-
-static bool entry_form_is_monitor_type(const wchar_t *card_type) {
-    return card_type &&
-           (_wcsicmp(card_type, L"cpu") == 0 ||
-            _wcsicmp(card_type, L"memory") == 0 ||
-            _wcsicmp(card_type, L"disk") == 0 ||
-           _wcsicmp(card_type, L"network") == 0 ||
-           _wcsicmp(card_type, L"website") == 0 ||
-           _wcsicmp(card_type, L"process") == 0 ||
-           _wcsicmp(card_type, L"status") == 0 ||
-           _wcsicmp(card_type, L"ping") == 0 ||
-           _wcsicmp(card_type, L"gpu") == 0 ||
-           _wcsicmp(card_type, L"battery") == 0 ||
-           _wcsicmp(card_type, L"wifi") == 0 ||
-           _wcsicmp(card_type, L"storage") == 0 ||
-           _wcsicmp(card_type, L"events") == 0 ||
-           _wcsicmp(card_type, L"optonav-health") == 0 ||
-           _wcsicmp(card_type, L"prompt") == 0 ||
-           _wcsicmp(card_type, L"split") == 0 ||
-           _wcsicmp(card_type, L"toggle-service") == 0 ||
-           _wcsicmp(card_type, L"toggle-process") == 0 ||
-           _wcsicmp(card_type, L"sound") == 0);
+static bool entry_form_is_known_special_type(const wchar_t *card_type) {
+    size_t i;
+    if (!card_type || !card_type[0]) return false;
+    for (i = 1; i < ARRAYSIZE(g_card_types); ++i) {
+        if (_wcsicmp(card_type, g_card_types[i].value) == 0) return true;
+    }
+    return false;
 }
 
 static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
@@ -1075,13 +1047,13 @@ static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int
     int selected = -1;
     HWND combo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-                                  x, y, w, FORM_FIELD_H * ((int)ARRAYSIZE(g_card_type_labels) + 1),
+                                  x, y, w, FORM_FIELD_H * ((int)ARRAYSIZE(g_card_types) + 1),
                                   hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
     fs->field_edits[FORM_CARD_TYPE_INDEX] = combo;
     SendMessageW(combo, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
-    for (i = 0; i < (int)ARRAYSIZE(g_card_type_labels); ++i) {
-        ComboBox_AddString(combo, g_card_type_labels[i]);
-        if (_wcsicmp(fs->field_values[FORM_CARD_TYPE_INDEX], g_card_type_values[i]) == 0) selected = i;
+    for (i = 0; i < (int)ARRAYSIZE(g_card_types); ++i) {
+        ComboBox_AddString(combo, g_card_types[i].label);
+        if (_wcsicmp(fs->field_values[FORM_CARD_TYPE_INDEX], g_card_types[i].value) == 0) selected = i;
     }
     if (selected < 0 && fs->field_values[FORM_CARD_TYPE_INDEX][0]) {
         selected = ComboBox_AddString(combo, fs->field_values[FORM_CARD_TYPE_INDEX]);
@@ -1091,8 +1063,8 @@ static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int
 
 static const wchar_t *entry_form_selected_card_type(const EntryFormState *fs) {
     int selected = ComboBox_GetCurSel(fs->field_edits[FORM_CARD_TYPE_INDEX]);
-    if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_type_values)) {
-        return g_card_type_values[selected];
+    if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_types)) {
+        return g_card_types[selected].value;
     }
     return L"";
 }
@@ -1187,25 +1159,24 @@ static void entry_form_layout_controls(HWND hwnd, EntryFormState *fs) {
         }
         if (!visible) continue;
         if (i == FORM_CARD_TYPE_INDEX) {
-            control_h = FORM_FIELD_H * ((int)ARRAYSIZE(g_card_type_labels) + 1);
+            control_h = FORM_FIELD_H * ((int)ARRAYSIZE(g_card_types) + 1);
         } else if (i == FORM_CATEGORY_INDEX) {
             control_h = FORM_FIELD_H * 8;
         }
         SetWindowPos(fs->field_label_windows[i], NULL, FORM_PAD, y + 3,
                      FORM_LABEL_W, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
         if (sound_field) {
-            int play_w = 46;
-            int browse_w = 66;
-            int gap = 4;
-            int edit_w = field_w - play_w - browse_w - 2 * gap;
+            int edit_w = field_w - FORM_SOUND_PLAY_W - FORM_SOUND_BROWSE_W -
+                         2 * FORM_SOUND_BUTTON_GAP;
             SetWindowPos(fs->field_edits[i], NULL, FORM_PAD + FORM_LABEL_W, y,
                          edit_w, control_h, SWP_NOZORDER | SWP_NOACTIVATE);
             SetWindowPos(fs->sound_browse_buttons[sound_slot], NULL,
-                         FORM_PAD + FORM_LABEL_W + edit_w + gap, y,
-                         browse_w, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
+                         FORM_PAD + FORM_LABEL_W + edit_w + FORM_SOUND_BUTTON_GAP, y,
+                         FORM_SOUND_BROWSE_W, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
             SetWindowPos(fs->sound_play_buttons[sound_slot], NULL,
-                         FORM_PAD + FORM_LABEL_W + edit_w + gap + browse_w + gap, y,
-                         play_w, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
+                         FORM_PAD + FORM_LABEL_W + edit_w + FORM_SOUND_BUTTON_GAP +
+                         FORM_SOUND_BROWSE_W + FORM_SOUND_BUTTON_GAP, y,
+                         FORM_SOUND_PLAY_W, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
         } else {
             SetWindowPos(fs->field_edits[i], NULL, FORM_PAD + FORM_LABEL_W, y,
                          field_w, control_h, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1399,7 +1370,7 @@ static void entry_form_browse_sound(HWND hwnd, EntryFormState *fs, int slot) {
     OPENFILENAMEW ofn;
     wchar_t path[MAX_PATH] = L"";
     wchar_t resolved[MAX_PATH];
-    if (slot < 0 || slot >= 3) return;
+    if (slot < 0 || slot >= FORM_SOUND_FIELD_COUNT) return;
     GetWindowTextW(fs->field_edits[FORM_SOUND_INDEX + slot], path, ARRAYSIZE(path));
     entry_form_resolve_sound_path(fs, path, resolved, ARRAYSIZE(resolved));
     if (resolved[0]) wcsncpy_s(path, ARRAYSIZE(path), resolved, _TRUNCATE);
@@ -1419,7 +1390,7 @@ static void entry_form_browse_sound(HWND hwnd, EntryFormState *fs, int slot) {
 static void entry_form_preview_sound(EntryFormState *fs, int slot) {
     wchar_t value[512];
     wchar_t resolved[MAX_PATH];
-    if (slot < 0 || slot >= 3) return;
+    if (slot < 0 || slot >= FORM_SOUND_FIELD_COUNT) return;
     GetWindowTextW(fs->field_edits[FORM_SOUND_INDEX + slot], value, ARRAYSIZE(value));
     entry_form_resolve_sound_path(fs, value, resolved, ARRAYSIZE(resolved));
     if (resolved[0]) PlaySoundW(resolved, NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
@@ -1469,8 +1440,8 @@ static void entry_form_collect_values(EntryFormState *fs) {
     for (i = 0; i < FORM_FIELD_COUNT; ++i) {
         if (i == FORM_CARD_TYPE_INDEX) {
             int selected = ComboBox_GetCurSel(fs->field_edits[i]);
-            if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_type_values)) {
-                wcscpy_s(fs->field_values[i], ARRAYSIZE(fs->field_values[i]), g_card_type_values[selected]);
+            if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_types)) {
+                wcscpy_s(fs->field_values[i], ARRAYSIZE(fs->field_values[i]), g_card_types[selected].value);
             } else {
                 GetWindowTextW(fs->field_edits[i], fs->field_values[i], (int)ARRAYSIZE(fs->field_values[i]));
             }
@@ -1492,11 +1463,13 @@ static LRESULT entry_form_handle_command(HWND hwnd, EntryFormState *fs, WPARAM w
     int id = LOWORD(wParam);
     int check_index = entry_form_check_index_from_id(id);
 
-    if (id >= IDC_FORM_SOUND_BROWSE_BASE && id < IDC_FORM_SOUND_BROWSE_BASE + 3) {
+    if (id >= IDC_FORM_SOUND_BROWSE_BASE &&
+        id < IDC_FORM_SOUND_BROWSE_BASE + FORM_SOUND_FIELD_COUNT) {
         entry_form_browse_sound(hwnd, fs, id - IDC_FORM_SOUND_BROWSE_BASE);
         return 0;
     }
-    if (id >= IDC_FORM_SOUND_PLAY_BASE && id < IDC_FORM_SOUND_PLAY_BASE + 3) {
+    if (id >= IDC_FORM_SOUND_PLAY_BASE &&
+        id < IDC_FORM_SOUND_PLAY_BASE + FORM_SOUND_FIELD_COUNT) {
         entry_form_preview_sound(fs, id - IDC_FORM_SOUND_PLAY_BASE);
         return 0;
     }
@@ -1701,7 +1674,7 @@ static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
     free(entry->sound); entry->sound = _wcsdup(fs->field_values[FORM_SOUND_INDEX]);
     free(entry->success_sound); entry->success_sound = _wcsdup(fs->field_values[FORM_SUCCESS_SOUND_INDEX]);
     free(entry->failure_sound); entry->failure_sound = _wcsdup(fs->field_values[FORM_FAILURE_SOUND_INDEX]);
-    if (entry_form_is_monitor_type(entry->card_type)) {
+    if (entry_form_is_known_special_type(entry->card_type)) {
         free(entry->rss_url);
         entry->rss_url = _wcsdup(L"");
     }

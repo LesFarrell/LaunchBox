@@ -253,6 +253,7 @@ enum {
 typedef struct {
     RECT rect;
     int entry_index;
+    int category_index;
     bool hovered;
     bool pressed;
 } CardVisual;
@@ -1764,7 +1765,7 @@ static void invalidate_visible_monitor_cards(AppState *app) {
         if (!entry_is_monitor(&app->entries.items[i]) && !entry_is_process(&app->entries.items[i]) &&
             !entry_is_live_card(&app->entries.items[i]) && !entry_is_toggle_service(&app->entries.items[i]) &&
             !entry_is_toggle_process(&app->entries.items[i])) continue;
-        category_index = find_category_index(app, entry_category_name(&app->entries.items[i]));
+        category_index = app->cards[i].category_index;
         if (category_index >= 0 && app->categories[category_index].collapsed) continue;
         rect = app->cards[i].rect;
         OffsetRect(&rect, 0, HEADER_H - app->scroll_y);
@@ -2163,6 +2164,7 @@ static void recalc_layout(AppState *app, int client_w, int client_h) {
             for (i = 0; i < app->entries.count; ++i) {
                 CardVisual *card = &app->cards[i];
                 card->entry_index = i;
+                card->category_index = -1;
                 SetRectEmpty(&card->rect);
             }
             {
@@ -2191,6 +2193,7 @@ static void recalc_layout(AppState *app, int client_w, int client_h) {
                         int col;
                         int card_h;
                         card = &app->cards[j];
+                        card->category_index = i;
                         col = row_count % app->cols;
                         card_h = calculate_card_height(app, hdc, &app->entries.items[j]);
                         card->rect.left = MARGIN + col * (app->card_w + GRID_GAP);
@@ -2741,6 +2744,32 @@ static void play_card_sound(const wchar_t *sound_path) {
     PlaySoundW(path, NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
 }
 
+static void play_card_result_sound(const Entry *entry, bool succeeded) {
+    play_card_sound(succeeded ? entry->success_sound : entry->failure_sound);
+}
+
+static bool shell_open_card_target(HWND hwnd, const Entry *entry, const wchar_t *target,
+                                   const wchar_t *error_message) {
+    HINSTANCE result = ShellExecuteW(hwnd, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+    bool succeeded = (INT_PTR)result > 32;
+    play_card_result_sound(entry, succeeded);
+    if (!succeeded && error_message) show_error_box(L"LaunchBox Error", error_message);
+    return succeeded;
+}
+
+static void post_run_notify(UINT message, const Entry *entry) {
+    RunNotify *notify = (RunNotify *)calloc(1, sizeof(*notify));
+    if (!notify) return;
+    notify->title = wcsdup_local(entry->title ? entry->title : L"");
+    notify->category = wcsdup_local(entry_category_name(entry));
+    if (!notify->title || !notify->category ||
+        !PostMessageW(g_app.hwnd, message, 0, (LPARAM)notify)) {
+        free(notify->title);
+        free(notify->category);
+        free(notify);
+    }
+}
+
 static BOOL shell_execute_entry(const Entry *entry, const wchar_t *file, const wchar_t *params,
                                 const wchar_t *cwd, PROCESS_INFORMATION *pi, bool *launch_cancelled) {
     SHELLEXECUTEINFOW exec_info;
@@ -2789,20 +2818,7 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
 
-    {
-        RunNotify *notify = (RunNotify *)malloc(sizeof(RunNotify));
-        if (notify) {
-            notify->title = wcsdup_local(entry->title ? entry->title : L"");
-            notify->category = wcsdup_local(entry_category_name(entry));
-            if (notify->title && notify->category) {
-                PostMessageW(g_app.hwnd, WM_APP_LAUNCH_STARTED, 0, (LPARAM)notify);
-            } else {
-                free(notify->title);
-                free(notify->category);
-                free(notify);
-            }
-        }
-    }
+    post_run_notify(WM_APP_LAUNCH_STARTED, entry);
 
     if (have_script) {
         if (entry->elevated) {
@@ -2856,11 +2872,8 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
     }
 
 cleanup:
-    if (ok) {
-        play_card_sound(entry->success_sound);
-    } else if (!launch_cancelled) {
-        play_card_sound(entry->failure_sound);
-    }
+    if (ok) play_card_result_sound(entry, true);
+    else if (!launch_cancelled) play_card_result_sound(entry, false);
     if (!ok && !launch_cancelled) {
         show_error_box(L"LaunchBox Error", L"Failed to launch command.");
     }
@@ -2869,20 +2882,7 @@ cleanup:
     if (script_path && script_is_temp) DeleteFileW(script_path);
     if (pi.hProcess) CloseHandle(pi.hProcess);
     if (pi.hThread) CloseHandle(pi.hThread);
-    {
-        RunNotify *notify = (RunNotify *)malloc(sizeof(RunNotify));
-        if (notify) {
-            notify->title = wcsdup_local(entry->title ? entry->title : L"");
-            notify->category = wcsdup_local(entry_category_name(entry));
-            if (notify->title && notify->category) {
-                PostMessageW(g_app.hwnd, WM_APP_LAUNCH_ENDED, 0, (LPARAM)notify);
-            } else {
-                free(notify->title);
-                free(notify->category);
-                free(notify);
-            }
-        }
-    }
+    post_run_notify(WM_APP_LAUNCH_ENDED, entry);
     free(cmdline);
     free(script_path);
     free(script_text);
@@ -2891,44 +2891,60 @@ cleanup:
     return 0;
 }
 
-static void launch_entry_async(const Entry *entry) {
-    Entry *copy = (Entry *)calloc(1, sizeof(Entry));
-    HANDLE thread = NULL;
+static bool duplicate_entry_text(wchar_t **destination, const wchar_t *source) {
+    *destination = wcsdup_local(source ? source : L"");
+    return *destination != NULL;
+}
+
+static Entry *copy_entry_for_launch(const Entry *entry) {
+    Entry *copy = (Entry *)calloc(1, sizeof(*copy));
     int i;
-    if (!copy) return;
-    copy->category = wcsdup_local(entry->category);
-    copy->title = wcsdup_local(entry->title);
-    copy->description = wcsdup_local(entry->description);
-    copy->command = wcsdup_local(entry->command);
-    copy->arguments = wcsdup_local(entry->arguments);
-    copy->working_directory = wcsdup_local(entry->working_directory);
-    copy->script_file = wcsdup_local(entry->script_file);
-    copy->rss_url = wcsdup_local(entry->rss_url);
-    copy->card_type = wcsdup_local(entry->card_type);
-    copy->prompt_label = wcsdup_local(entry->prompt_label);
-    copy->prompt_default = wcsdup_local(entry->prompt_default);
-    copy->primary_label = wcsdup_local(entry->primary_label);
-    copy->secondary_label = wcsdup_local(entry->secondary_label);
-    copy->secondary_command = wcsdup_local(entry->secondary_command);
-    copy->secondary_arguments = wcsdup_local(entry->secondary_arguments);
-    copy->sound = wcsdup_local(entry->sound);
-    copy->success_sound = wcsdup_local(entry->success_sound);
-    copy->failure_sound = wcsdup_local(entry->failure_sound);
-    copy->script_count = entry->script_count;
+    if (!copy) return NULL;
+    if (!duplicate_entry_text(&copy->category, entry->category) ||
+        !duplicate_entry_text(&copy->title, entry->title) ||
+        !duplicate_entry_text(&copy->description, entry->description) ||
+        !duplicate_entry_text(&copy->command, entry->command) ||
+        !duplicate_entry_text(&copy->arguments, entry->arguments) ||
+        !duplicate_entry_text(&copy->working_directory, entry->working_directory) ||
+        !duplicate_entry_text(&copy->script_file, entry->script_file) ||
+        !duplicate_entry_text(&copy->rss_url, entry->rss_url) ||
+        !duplicate_entry_text(&copy->card_type, entry->card_type) ||
+        !duplicate_entry_text(&copy->prompt_label, entry->prompt_label) ||
+        !duplicate_entry_text(&copy->prompt_default, entry->prompt_default) ||
+        !duplicate_entry_text(&copy->primary_label, entry->primary_label) ||
+        !duplicate_entry_text(&copy->secondary_label, entry->secondary_label) ||
+        !duplicate_entry_text(&copy->secondary_command, entry->secondary_command) ||
+        !duplicate_entry_text(&copy->secondary_arguments, entry->secondary_arguments) ||
+        !duplicate_entry_text(&copy->sound, entry->sound) ||
+        !duplicate_entry_text(&copy->success_sound, entry->success_sound) ||
+        !duplicate_entry_text(&copy->failure_sound, entry->failure_sound)) {
+        free_launch_copy(copy);
+        return NULL;
+    }
     copy->run_hidden = entry->run_hidden;
     copy->keep_open = entry->keep_open;
     copy->elevated = entry->elevated;
     if (entry->script_count > 0) {
         copy->script_lines = (wchar_t **)calloc((size_t)entry->script_count, sizeof(wchar_t *));
         if (!copy->script_lines) {
-            free_entry(copy);
-            free(copy);
-            return;
+            free_launch_copy(copy);
+            return NULL;
         }
         for (i = 0; i < entry->script_count; ++i) {
-            copy->script_lines[i] = wcsdup_local(entry->script_lines[i]);
+            if (!duplicate_entry_text(&copy->script_lines[i], entry->script_lines[i])) {
+                free_launch_copy(copy);
+                return NULL;
+            }
+            copy->script_count++;
         }
     }
+    return copy;
+}
+
+static void launch_entry_async(const Entry *entry) {
+    Entry *copy = copy_entry_for_launch(entry);
+    HANDLE thread;
+    if (!copy) return;
     thread = CreateThread(NULL, 0, launch_thread_proc, copy, 0, NULL);
     if (thread == NULL) {
         free_entry(copy);
@@ -3409,6 +3425,9 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
     int i;
     int content_right = get_scroll_area_right(app);
     int content_bottom = min_i(HEADER_H + app->scroll_h, app->form_h - app->footer_h - 1);
+    int title_line_h = measure_line_height(memdc, app->font_card_title);
+    int small_line_h = measure_line_height(memdc, app->font_small);
+    int mono_line_h = measure_line_height(memdc, app->font_mono);
     RECT content_clip = {0, HEADER_H, content_right, content_bottom};
     FillRect(memdc, &client, app->brush_bg_dark);
 
@@ -3479,9 +3498,9 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         OffsetRect(&category_rect, 0, HEADER_H - app->scroll_y);
         if (category_rect.bottom <= content_clip.top || category_rect.top >= content_clip.bottom) continue;
 
-        cat_brush = CreateSolidBrush(is_category_ghosted ? app->colors.bg_dark :
-                                     (is_drop_target ? app->colors.bg_card_hov :
-                                      ((is_hover || is_pressed) ? app->colors.bg_card_hov : app->colors.bg_dark)));
+        cat_brush = is_category_ghosted ? app->brush_bg_dark :
+                    ((is_drop_target || is_hover || is_pressed) ? app->brush_bg_card_hov :
+                                                                  app->brush_bg_dark);
         cat_pen = CreatePen(is_category_ghosted ? PS_DASH : PS_SOLID,
                             is_drop_target ? 2 : 1,
                             is_drop_target ? app->colors.accent : app->colors.border);
@@ -3490,7 +3509,6 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         Rectangle(memdc, category_rect.left, category_rect.top, category_rect.right, category_rect.bottom);
         SelectObject(memdc, old_brush);
         SelectObject(memdc, old_pen);
-        DeleteObject(cat_brush);
         DeleteObject(cat_pen);
 
         swprintf(label, ARRAY_COUNT(label), L"%ls %ls", category->collapsed ? L"\x25B8" : L"\x25BE", category->name);
@@ -3507,9 +3525,9 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         RECT card_rect = card->rect;
         wchar_t cmd_text[512];
         wchar_t dir_text[512];
-        int title_h = measure_line_height(memdc, app->font_card_title);
-        int desc_line_h = measure_line_height(memdc, app->font_small);
-        int cmd_line_h = measure_line_height(memdc, app->font_mono);
+        int title_h = title_line_h;
+        int desc_line_h = small_line_h;
+        int cmd_line_h = mono_line_h;
         int dir_h = desc_line_h;
         int content_top;
         int dir_top;
@@ -3528,7 +3546,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         bool is_live_card = entry_is_live_card(entry);
         bool is_toggle = entry_is_toggle_service(entry) || entry_is_toggle_process(entry);
         RssState *rss = is_rss ? find_rss_state(app, entry->rss_url) : NULL;
-        int entry_category_index = find_category_index(app, entry_category_name(entry));
+        int entry_category_index = card->category_index;
         HICON icon = get_entry_icon(app, entry);
         bool is_hover = (app->hover_card == i);
         bool is_flash = (app->flash_card == i);
@@ -3544,10 +3562,10 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         clip_rect = content_clip;
         IntersectClipRect(memdc, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom);
 
-        card_brush = CreateSolidBrush((is_being_dragged || is_category_ghosted) ? app->colors.bg_dark :
-                                      (is_flash ? app->colors.accent : (is_hover ? app->colors.bg_card_hov : app->colors.bg_card)));
+        card_brush = (is_being_dragged || is_category_ghosted) ? app->brush_bg_dark :
+                     (is_flash ? app->brush_accent :
+                      (is_hover ? app->brush_bg_card_hov : app->brush_bg_card));
         FillRect(memdc, &card_rect, card_brush);
-        DeleteObject(card_brush);
 
         if (is_being_dragged || is_category_ghosted) {
             HPEN drag_pen = CreatePen(PS_DASH, 1, is_category_ghosted ? app->colors.border : app->colors.accent_hov);
@@ -6067,10 +6085,10 @@ static void toggle_process_card(AppState *app, Entry *entry) {
     sample_process_state(app, state);
     if (state && state->running) {
         if (!stop_monitored_processes(entry)) {
-            play_card_sound(entry->failure_sound);
+            play_card_result_sound(entry, false);
             show_error_box(L"LaunchBox", L"The application could not be stopped. It may require administrator rights.");
         } else {
-            play_card_sound(entry->success_sound);
+            play_card_result_sound(entry, true);
         }
     } else {
         launch_entry_async(entry);
@@ -6084,10 +6102,15 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
     play_card_sound(entry->sound);
     if (entry_is_sound(entry)) return;
     if (entry_is_toggle_service(entry) || entry_is_toggle_process(entry)) {
+        ProcessState *process_state = NULL;
         bool known = true;
-        bool on = entry_is_toggle_service(entry)
-            ? query_service_running(entry->command, &known)
-            : (find_process_state(app, entry->command, false) && find_process_state(app, entry->command, false)->running);
+        bool on;
+        if (entry_is_toggle_service(entry)) {
+            on = query_service_running(entry->command, &known);
+        } else {
+            process_state = find_process_state(app, entry->command, false);
+            on = process_state && process_state->running;
+        }
         if (entry->confirm_before_launch) {
             wchar_t message[320];
             swprintf_s(message, ARRAY_COUNT(message), L"Turn %ls \"%ls\"?", on ? L"off" : L"on", entry->title);
@@ -6101,13 +6124,8 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
         return;
     }
     if (entry_is_website(entry)) {
-        HINSTANCE result = ShellExecuteW(hwnd, L"open", entry->command, NULL, NULL, SW_SHOWNORMAL);
-        if ((INT_PTR)result <= 32) {
-            play_card_sound(entry->failure_sound);
-            show_error_box(L"LaunchBox Error", L"Failed to open the monitored website.");
-        } else {
-            play_card_sound(entry->success_sound);
-        }
+        shell_open_card_target(hwnd, entry, entry->command,
+                               L"Failed to open the monitored website.");
         return;
     }
     if (entry_is_process(entry)) {
@@ -6138,11 +6156,9 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
         } else if (_wcsicmp(entry->card_type, L"events") == 0) {
             result = ShellExecuteW(hwnd, L"open", L"eventvwr.msc", NULL, NULL, SW_SHOWNORMAL);
         }
+        play_card_result_sound(entry, (INT_PTR)result > 32);
         if ((INT_PTR)result <= 32) {
-            play_card_sound(entry->failure_sound);
             show_error_box(L"LaunchBox Error", L"Failed to open the live card target.");
-        } else {
-            play_card_sound(entry->success_sound);
         }
         return;
     }
@@ -6160,11 +6176,9 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
         SetTimer(hwnd, 1, CARD_FLASH_MS, NULL);
         InvalidateRect(hwnd, NULL, FALSE);
         result = ShellExecuteW(hwnd, L"open", target, NULL, NULL, SW_SHOWNORMAL);
+        play_card_result_sound(entry, (INT_PTR)result > 32);
         if ((INT_PTR)result <= 32) {
-            play_card_sound(entry->failure_sound);
             show_error_box(L"LaunchBox Error", L"Failed to open the system monitor application.");
-        } else {
-            play_card_sound(entry->success_sound);
         }
         return;
     }
@@ -6179,7 +6193,7 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
             rss->links[rss->current] && rss->links[rss->current][0]) {
             if (is_openable_feed_link(rss->links[rss->current])) {
                 HINSTANCE result = ShellExecuteW(hwnd, L"open", rss->links[rss->current], NULL, NULL, SW_SHOWNORMAL);
-                play_card_sound((INT_PTR)result > 32 ? entry->success_sound : entry->failure_sound);
+                play_card_result_sound(entry, (INT_PTR)result > 32);
             } else {
                 show_error_box(L"LaunchBox", L"This news article link is not a web address and was not opened.");
             }
