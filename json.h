@@ -22,6 +22,9 @@ typedef struct {
     wchar_t *secondary_label;
     wchar_t *secondary_command;
     wchar_t *secondary_arguments;
+    wchar_t *sound;
+    wchar_t *success_sound;
+    wchar_t *failure_sound;
     bool run_hidden;
     bool keep_open;
     bool elevated;

@@ -19,6 +19,7 @@
 #include <icmpapi.h>
 #include <wlanapi.h>
 #include <winevt.h>
+#include <mmsystem.h>
 #include "json.h"
 #include "palette.h"
 #include "dialogs.h"
@@ -49,6 +50,7 @@
 #pragma comment(lib, "wlanapi.lib")
 #pragma comment(lib, "wevtapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "winmm.lib")
 
 #define IDI_APP 101
 
@@ -341,6 +343,7 @@ typedef struct {
     LiveCardState *live_cards;
     int live_card_count;
     int live_card_capacity;
+    bool sounds_muted;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -1690,6 +1693,10 @@ static bool entry_is_toggle_process(const Entry *entry) {
     return entry && entry->card_type && _wcsicmp(entry->card_type, L"toggle-process") == 0;
 }
 
+static bool entry_is_sound(const Entry *entry) {
+    return entry && entry->card_type && _wcsicmp(entry->card_type, L"sound") == 0;
+}
+
 static bool query_service_running(const wchar_t *service_name, bool *known) {
     SC_HANDLE manager;
     SC_HANDLE service;
@@ -2720,6 +2727,20 @@ static bool resolve_entry_working_directory(const Entry *entry, wchar_t *out, si
     return file_exists_dir(out);
 }
 
+static void play_card_sound(const wchar_t *sound_path) {
+    wchar_t config_dir[MAX_PATH];
+    wchar_t resolved[MAX_PATH];
+    const wchar_t *path = sound_path;
+    if (g_app.sounds_muted || !path || !path[0]) return;
+    if (PathIsRelativeW(path)) {
+        wcscpy_s(config_dir, ARRAY_COUNT(config_dir), g_app.config_path);
+        PathRemoveFileSpecW(config_dir);
+        if (!PathCombineW(resolved, config_dir, path)) return;
+        path = resolved;
+    }
+    PlaySoundW(path, NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+}
+
 static BOOL shell_execute_entry(const Entry *entry, const wchar_t *file, const wchar_t *params,
                                 const wchar_t *cwd, PROCESS_INFORMATION *pi, bool *launch_cancelled) {
     SHELLEXECUTEINFOW exec_info;
@@ -2835,6 +2856,11 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
     }
 
 cleanup:
+    if (ok) {
+        play_card_sound(entry->success_sound);
+    } else if (!launch_cancelled) {
+        play_card_sound(entry->failure_sound);
+    }
     if (!ok && !launch_cancelled) {
         show_error_box(L"LaunchBox Error", L"Failed to launch command.");
     }
@@ -2885,6 +2911,9 @@ static void launch_entry_async(const Entry *entry) {
     copy->secondary_label = wcsdup_local(entry->secondary_label);
     copy->secondary_command = wcsdup_local(entry->secondary_command);
     copy->secondary_arguments = wcsdup_local(entry->secondary_arguments);
+    copy->sound = wcsdup_local(entry->sound);
+    copy->success_sound = wcsdup_local(entry->success_sound);
+    copy->failure_sound = wcsdup_local(entry->failure_sound);
     copy->script_count = entry->script_count;
     copy->run_hidden = entry->run_hidden;
     copy->keep_open = entry->keep_open;
@@ -5595,7 +5624,8 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *co
         }
     }
 
-    confirmed = prompt_entry_dialog(app->hwnd, &app->colors, entry, category_names, category_count);
+    confirmed = prompt_entry_dialog(app->hwnd, &app->colors, entry, category_names, category_count,
+                                    app->config_path);
 
     if (is_file_script) {
         int i;
@@ -5837,6 +5867,20 @@ static void show_category_context_menu(AppState *app, HWND hwnd, int category_in
     }
 }
 
+static void show_background_context_menu(AppState *app, HWND hwnd, int x, int y) {
+    POINT pt = { x, y };
+    const wchar_t *items[1];
+    int choice;
+    items[0] = app->sounds_muted ? L"Enable Card Sounds" : L"Mute Card Sounds";
+    ClientToScreen(hwnd, &pt);
+    choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, 1);
+    if (choice == 0) {
+        app->sounds_muted = !app->sounds_muted;
+        WritePrivateProfileStringW(L"sound", L"muted", app->sounds_muted ? L"1" : L"0", app->state_path);
+        if (app->sounds_muted) PlaySoundW(NULL, NULL, 0);
+    }
+}
+
 static bool stop_monitored_processes(const Entry *entry) {
     HANDLE snapshot;
     PROCESSENTRY32W process;
@@ -6023,7 +6067,10 @@ static void toggle_process_card(AppState *app, Entry *entry) {
     sample_process_state(app, state);
     if (state && state->running) {
         if (!stop_monitored_processes(entry)) {
+            play_card_sound(entry->failure_sound);
             show_error_box(L"LaunchBox", L"The application could not be stopped. It may require administrator rights.");
+        } else {
+            play_card_sound(entry->success_sound);
         }
     } else {
         launch_entry_async(entry);
@@ -6034,6 +6081,8 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
     Entry *entry;
     if (!app || index < 0 || index >= app->entries.count) return;
     entry = &app->entries.items[index];
+    play_card_sound(entry->sound);
+    if (entry_is_sound(entry)) return;
     if (entry_is_toggle_service(entry) || entry_is_toggle_process(entry)) {
         bool known = true;
         bool on = entry_is_toggle_service(entry)
@@ -6053,7 +6102,12 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
     }
     if (entry_is_website(entry)) {
         HINSTANCE result = ShellExecuteW(hwnd, L"open", entry->command, NULL, NULL, SW_SHOWNORMAL);
-        if ((INT_PTR)result <= 32) show_error_box(L"LaunchBox Error", L"Failed to open the monitored website.");
+        if ((INT_PTR)result <= 32) {
+            play_card_sound(entry->failure_sound);
+            show_error_box(L"LaunchBox Error", L"Failed to open the monitored website.");
+        } else {
+            play_card_sound(entry->success_sound);
+        }
         return;
     }
     if (entry_is_process(entry)) {
@@ -6084,7 +6138,12 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
         } else if (_wcsicmp(entry->card_type, L"events") == 0) {
             result = ShellExecuteW(hwnd, L"open", L"eventvwr.msc", NULL, NULL, SW_SHOWNORMAL);
         }
-        if ((INT_PTR)result <= 32) show_error_box(L"LaunchBox Error", L"Failed to open the live card target.");
+        if ((INT_PTR)result <= 32) {
+            play_card_sound(entry->failure_sound);
+            show_error_box(L"LaunchBox Error", L"Failed to open the live card target.");
+        } else {
+            play_card_sound(entry->success_sound);
+        }
         return;
     }
     if (entry_is_monitor(entry)) {
@@ -6102,7 +6161,10 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
         InvalidateRect(hwnd, NULL, FALSE);
         result = ShellExecuteW(hwnd, L"open", target, NULL, NULL, SW_SHOWNORMAL);
         if ((INT_PTR)result <= 32) {
+            play_card_sound(entry->failure_sound);
             show_error_box(L"LaunchBox Error", L"Failed to open the system monitor application.");
+        } else {
+            play_card_sound(entry->success_sound);
         }
         return;
     }
@@ -6116,7 +6178,8 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
         if (rss && rss->count > 0 && rss->current >= 0 && rss->current < rss->count &&
             rss->links[rss->current] && rss->links[rss->current][0]) {
             if (is_openable_feed_link(rss->links[rss->current])) {
-                ShellExecuteW(hwnd, L"open", rss->links[rss->current], NULL, NULL, SW_SHOWNORMAL);
+                HINSTANCE result = ShellExecuteW(hwnd, L"open", rss->links[rss->current], NULL, NULL, SW_SHOWNORMAL);
+                play_card_sound((INT_PTR)result > 32 ? entry->success_sound : entry->failure_sound);
             } else {
                 show_error_box(L"LaunchBox", L"This news article link is not a web address and was not opened.");
             }
@@ -6588,6 +6651,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 else if (choice == delete_slot) delete_entry_at(app, card);
             } else if (category >= 0) {
                 show_category_context_menu(app, hwnd, category, x, y);
+            } else {
+                show_background_context_menu(app, hwnd, x, y);
             }
         } return 0;
         case WM_LBUTTONDOWN: {
@@ -7158,6 +7223,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
         if (argv) LocalFree(argv);
         return 1;
     }
+    g_app.sounds_muted = GetPrivateProfileIntW(L"sound", L"muted", 0, g_app.state_path) != 0;
     if (argc > 1) {
         wcscpy_s(g_app.config_path, ARRAY_COUNT(g_app.config_path), argv[1]);
     } else {

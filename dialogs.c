@@ -1,9 +1,16 @@
 #include "dialogs.h"
 #include <windowsx.h>
+#include <commdlg.h>
+#include <mmsystem.h>
+#include <shlwapi.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "shlwapi.lib")
 
 #define IDC_PROMPT_EDIT 501
 #define IDC_PROMPT_OK 502
@@ -858,7 +865,7 @@ enum {
     FORM_CHECK_BOX = 14,
     FORM_BTN_W = 90,
     FORM_BTN_H = 26,
-    FORM_FIELD_COUNT = 14,
+    FORM_FIELD_COUNT = 17,
     FORM_CHECK_COUNT = 4,
     FORM_RSS_URL_INDEX = 5,
     FORM_CARD_TYPE_INDEX = 6,
@@ -868,7 +875,10 @@ enum {
     FORM_SECONDARY_LABEL_INDEX = 10,
     FORM_SECONDARY_COMMAND_INDEX = 11,
     FORM_SECONDARY_ARGUMENTS_INDEX = 12,
-    FORM_CATEGORY_INDEX = 13,
+    FORM_SOUND_INDEX = 13,
+    FORM_SUCCESS_SOUND_INDEX = 14,
+    FORM_FAILURE_SOUND_INDEX = 15,
+    FORM_CATEGORY_INDEX = 16,
 };
 
 enum {
@@ -877,6 +887,8 @@ enum {
     IDC_FORM_CHECK_BASE = 731,
     IDC_FORM_SAVE = 740,
     IDC_FORM_CANCEL = 741,
+    IDC_FORM_SOUND_BROWSE_BASE = 750,
+    IDC_FORM_SOUND_PLAY_BASE = 760,
 };
 
 typedef struct {
@@ -885,9 +897,12 @@ typedef struct {
     const wchar_t *field_labels[FORM_FIELD_COUNT];
     HWND field_label_windows[FORM_FIELD_COUNT];
     HWND field_edits[FORM_FIELD_COUNT];
+    HWND sound_browse_buttons[3];
+    HWND sound_play_buttons[3];
     wchar_t field_values[FORM_FIELD_COUNT][512];
     const wchar_t *const *category_names;
     int category_count;
+    const wchar_t *config_path;
     HWND script_edit;
     HWND type_help;
     wchar_t *script_value;
@@ -1005,7 +1020,8 @@ static const wchar_t *const g_card_type_labels[] = {
     L"Prompt Action",
     L"Split Action",
     L"Service Toggle",
-    L"Application Toggle"
+    L"Application Toggle",
+    L"Sound Only"
 };
 
 static const wchar_t *const g_card_type_values[] = {
@@ -1027,7 +1043,8 @@ static const wchar_t *const g_card_type_values[] = {
     L"prompt",
     L"split",
     L"toggle-service",
-    L"toggle-process"
+    L"toggle-process",
+    L"sound"
 };
 
 static bool entry_form_is_monitor_type(const wchar_t *card_type) {
@@ -1049,7 +1066,8 @@ static bool entry_form_is_monitor_type(const wchar_t *card_type) {
            _wcsicmp(card_type, L"prompt") == 0 ||
            _wcsicmp(card_type, L"split") == 0 ||
            _wcsicmp(card_type, L"toggle-service") == 0 ||
-           _wcsicmp(card_type, L"toggle-process") == 0);
+           _wcsicmp(card_type, L"toggle-process") == 0 ||
+           _wcsicmp(card_type, L"sound") == 0);
 }
 
 static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
@@ -1119,6 +1137,9 @@ static void entry_form_update_type_help(EntryFormState *fs) {
     } else if (_wcsicmp(type, L"toggle-process") == 0) {
         command_label = L"Application:";
         help = L"Shows an application state. Click starts it when stopped or stops it when running.";
+    } else if (_wcsicmp(type, L"sound") == 0) {
+        command_label = L"Command (unused):";
+        help = L"Plays the Activation Sound without launching a command. WAV files are supported.";
     } else if (type[0]) {
         help = L"Built-in live card. Command controls the application opened when the card is clicked.";
     }
@@ -1128,6 +1149,11 @@ static void entry_form_update_type_help(EntryFormState *fs) {
 
 static bool entry_form_field_is_visible(const EntryFormState *fs, int index) {
     const wchar_t *type = entry_form_selected_card_type(fs);
+    if (_wcsicmp(type, L"sound") == 0 &&
+        ((index >= 2 && index <= FORM_RSS_URL_INDEX) ||
+         index == FORM_SUCCESS_SOUND_INDEX || index == FORM_FAILURE_SOUND_INDEX)) {
+        return false;
+    }
     if (index == FORM_RSS_URL_INDEX) return type[0] == L'\0';
     if (index >= FORM_PROMPT_LABEL_INDEX && index <= FORM_PROMPT_DEFAULT_INDEX) {
         return _wcsicmp(type, L"prompt") == 0;
@@ -1142,6 +1168,7 @@ static void entry_form_layout_controls(HWND hwnd, EntryFormState *fs) {
     int y = FORM_PAD;
     int field_w = FORM_W - FORM_PAD - FORM_LABEL_W - FORM_PAD;
     int i;
+    bool sound_only = _wcsicmp(entry_form_selected_card_type(fs), L"sound") == 0;
     RECT window_rect;
     RECT client_rect;
     int nonclient_w;
@@ -1150,8 +1177,14 @@ static void entry_form_layout_controls(HWND hwnd, EntryFormState *fs) {
     for (i = 0; i < FORM_FIELD_COUNT; ++i) {
         bool visible = entry_form_field_is_visible(fs, i);
         int control_h = FORM_FIELD_H;
+        bool sound_field = i >= FORM_SOUND_INDEX && i <= FORM_FAILURE_SOUND_INDEX;
+        int sound_slot = i - FORM_SOUND_INDEX;
         ShowWindow(fs->field_label_windows[i], visible ? SW_SHOW : SW_HIDE);
         ShowWindow(fs->field_edits[i], visible ? SW_SHOW : SW_HIDE);
+        if (sound_field) {
+            ShowWindow(fs->sound_browse_buttons[sound_slot], visible ? SW_SHOW : SW_HIDE);
+            ShowWindow(fs->sound_play_buttons[sound_slot], visible ? SW_SHOW : SW_HIDE);
+        }
         if (!visible) continue;
         if (i == FORM_CARD_TYPE_INDEX) {
             control_h = FORM_FIELD_H * ((int)ARRAYSIZE(g_card_type_labels) + 1);
@@ -1160,18 +1193,38 @@ static void entry_form_layout_controls(HWND hwnd, EntryFormState *fs) {
         }
         SetWindowPos(fs->field_label_windows[i], NULL, FORM_PAD, y + 3,
                      FORM_LABEL_W, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
-        SetWindowPos(fs->field_edits[i], NULL, FORM_PAD + FORM_LABEL_W, y,
-                     field_w, control_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (sound_field) {
+            int play_w = 46;
+            int browse_w = 66;
+            int gap = 4;
+            int edit_w = field_w - play_w - browse_w - 2 * gap;
+            SetWindowPos(fs->field_edits[i], NULL, FORM_PAD + FORM_LABEL_W, y,
+                         edit_w, control_h, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(fs->sound_browse_buttons[sound_slot], NULL,
+                         FORM_PAD + FORM_LABEL_W + edit_w + gap, y,
+                         browse_w, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(fs->sound_play_buttons[sound_slot], NULL,
+                         FORM_PAD + FORM_LABEL_W + edit_w + gap + browse_w + gap, y,
+                         play_w, FORM_FIELD_H, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            SetWindowPos(fs->field_edits[i], NULL, FORM_PAD + FORM_LABEL_W, y,
+                         field_w, control_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         y += FORM_FIELD_H + FORM_ROW_GAP;
     }
 
     SetWindowPos(fs->type_help, NULL, FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_HELP_H,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     y += FORM_HELP_H + FORM_ROW_GAP;
-    SetWindowPos(fs->script_edit, NULL, FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_SCRIPT_H,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    y += FORM_SCRIPT_H + FORM_ROW_GAP;
+    ShowWindow(fs->script_edit, sound_only ? SW_HIDE : SW_SHOW);
+    if (!sound_only) {
+        SetWindowPos(fs->script_edit, NULL, FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_SCRIPT_H,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        y += FORM_SCRIPT_H + FORM_ROW_GAP;
+    }
     for (i = 0; i < FORM_CHECK_COUNT; ++i) {
+        ShowWindow(fs->checks[i], sound_only ? SW_HIDE : SW_SHOW);
+        if (sound_only) continue;
         SetWindowPos(fs->checks[i], NULL, FORM_PAD, y, FORM_W - 2 * FORM_PAD, FORM_CHECK_H,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         y += FORM_CHECK_H + FORM_ROW_GAP;
@@ -1213,6 +1266,19 @@ static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
                                                   FORM_PAD + FORM_LABEL_W, y, field_w, FORM_FIELD_H,
                                                   hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
             SendMessageW(fs->field_edits[i], WM_SETFONT, (WPARAM)fs->font_label, TRUE);
+            if (i >= FORM_SOUND_INDEX && i <= FORM_FAILURE_SOUND_INDEX) {
+                int slot = i - FORM_SOUND_INDEX;
+                fs->sound_browse_buttons[slot] = CreateWindowExW(0, L"BUTTON", L"Browse",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                    0, 0, 0, 0, hwnd,
+                    (HMENU)(INT_PTR)(IDC_FORM_SOUND_BROWSE_BASE + slot), NULL, NULL);
+                fs->sound_play_buttons[slot] = CreateWindowExW(0, L"BUTTON", L"Play",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                    0, 0, 0, 0, hwnd,
+                    (HMENU)(INT_PTR)(IDC_FORM_SOUND_PLAY_BASE + slot), NULL, NULL);
+                SendMessageW(fs->sound_browse_buttons[slot], WM_SETFONT, (WPARAM)fs->font_button, TRUE);
+                SendMessageW(fs->sound_play_buttons[slot], WM_SETFONT, (WPARAM)fs->font_button, TRUE);
+            }
         }
         y += FORM_FIELD_H + FORM_ROW_GAP;
     }
@@ -1313,6 +1379,52 @@ static int entry_form_check_index_from_id(int id) {
     return id - IDC_FORM_CHECK_BASE;
 }
 
+static void entry_form_resolve_sound_path(const EntryFormState *fs, const wchar_t *value,
+                                          wchar_t *resolved, size_t resolved_count) {
+    wchar_t base[MAX_PATH];
+    if (!value || !value[0]) {
+        resolved[0] = L'\0';
+        return;
+    }
+    if (!PathIsRelativeW(value) || !fs->config_path || !fs->config_path[0]) {
+        wcsncpy_s(resolved, resolved_count, value, _TRUNCATE);
+        return;
+    }
+    wcsncpy_s(base, ARRAYSIZE(base), fs->config_path, _TRUNCATE);
+    PathRemoveFileSpecW(base);
+    if (!PathCombineW(resolved, base, value)) resolved[0] = L'\0';
+}
+
+static void entry_form_browse_sound(HWND hwnd, EntryFormState *fs, int slot) {
+    OPENFILENAMEW ofn;
+    wchar_t path[MAX_PATH] = L"";
+    wchar_t resolved[MAX_PATH];
+    if (slot < 0 || slot >= 3) return;
+    GetWindowTextW(fs->field_edits[FORM_SOUND_INDEX + slot], path, ARRAYSIZE(path));
+    entry_form_resolve_sound_path(fs, path, resolved, ARRAYSIZE(resolved));
+    if (resolved[0]) wcsncpy_s(path, ARRAYSIZE(path), resolved, _TRUNCATE);
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Wave audio (*.wav)\0*.wav\0All files (*.*)\0*.*\0\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = ARRAYSIZE(path);
+    ofn.lpstrDefExt = L"wav";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (GetOpenFileNameW(&ofn)) {
+        SetWindowTextW(fs->field_edits[FORM_SOUND_INDEX + slot], path);
+    }
+}
+
+static void entry_form_preview_sound(EntryFormState *fs, int slot) {
+    wchar_t value[512];
+    wchar_t resolved[MAX_PATH];
+    if (slot < 0 || slot >= 3) return;
+    GetWindowTextW(fs->field_edits[FORM_SOUND_INDEX + slot], value, ARRAYSIZE(value));
+    entry_form_resolve_sound_path(fs, value, resolved, ARRAYSIZE(resolved));
+    if (resolved[0]) PlaySoundW(resolved, NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+}
+
 static LRESULT entry_form_handle_drawitem(EntryFormState *fs, LPARAM lParam) {
     const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
     int check_index = entry_form_check_index_from_id((int)dis->CtlID);
@@ -1379,6 +1491,15 @@ static void entry_form_collect_values(EntryFormState *fs) {
 static LRESULT entry_form_handle_command(HWND hwnd, EntryFormState *fs, WPARAM wParam) {
     int id = LOWORD(wParam);
     int check_index = entry_form_check_index_from_id(id);
+
+    if (id >= IDC_FORM_SOUND_BROWSE_BASE && id < IDC_FORM_SOUND_BROWSE_BASE + 3) {
+        entry_form_browse_sound(hwnd, fs, id - IDC_FORM_SOUND_BROWSE_BASE);
+        return 0;
+    }
+    if (id >= IDC_FORM_SOUND_PLAY_BASE && id < IDC_FORM_SOUND_PLAY_BASE + 3) {
+        entry_form_preview_sound(fs, id - IDC_FORM_SOUND_PLAY_BASE);
+        return 0;
+    }
 
     if (id == IDC_FORM_FIELD_BASE + FORM_CARD_TYPE_INDEX && HIWORD(wParam) == CBN_SELCHANGE) {
         entry_form_update_type_help(fs);
@@ -1577,6 +1698,9 @@ static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
     free(entry->secondary_label); entry->secondary_label = _wcsdup(fs->field_values[FORM_SECONDARY_LABEL_INDEX]);
     free(entry->secondary_command); entry->secondary_command = _wcsdup(fs->field_values[FORM_SECONDARY_COMMAND_INDEX]);
     free(entry->secondary_arguments); entry->secondary_arguments = _wcsdup(fs->field_values[FORM_SECONDARY_ARGUMENTS_INDEX]);
+    free(entry->sound); entry->sound = _wcsdup(fs->field_values[FORM_SOUND_INDEX]);
+    free(entry->success_sound); entry->success_sound = _wcsdup(fs->field_values[FORM_SUCCESS_SOUND_INDEX]);
+    free(entry->failure_sound); entry->failure_sound = _wcsdup(fs->field_values[FORM_FAILURE_SOUND_INDEX]);
     if (entry_form_is_monitor_type(entry->card_type)) {
         free(entry->rss_url);
         entry->rss_url = _wcsdup(L"");
@@ -1596,7 +1720,8 @@ static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
 }
 
 bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
-                          const wchar_t *const *category_names, int category_count) {
+                          const wchar_t *const *category_names, int category_count,
+                          const wchar_t *config_path) {
     EntryFormState fs;
     HWND hwnd;
 
@@ -1604,6 +1729,7 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     fs.colors = colors;
     fs.category_names = category_names;
     fs.category_count = category_count;
+    fs.config_path = config_path;
     fs.field_labels[0] = L"Title:";
     fs.field_labels[1] = L"Description:";
     fs.field_labels[2] = L"Command:";
@@ -1617,6 +1743,9 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     fs.field_labels[FORM_SECONDARY_LABEL_INDEX] = L"Secondary Label:";
     fs.field_labels[FORM_SECONDARY_COMMAND_INDEX] = L"Secondary Command:";
     fs.field_labels[FORM_SECONDARY_ARGUMENTS_INDEX] = L"Secondary Arguments:";
+    fs.field_labels[FORM_SOUND_INDEX] = L"Activation Sound:";
+    fs.field_labels[FORM_SUCCESS_SOUND_INDEX] = L"Success Sound:";
+    fs.field_labels[FORM_FAILURE_SOUND_INDEX] = L"Failure Sound:";
     fs.field_labels[FORM_CATEGORY_INDEX] = L"Category:";
     wcsncpy_s(fs.field_values[0], ARRAYSIZE(fs.field_values[0]), entry->title ? entry->title : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[1], ARRAYSIZE(fs.field_values[1]), entry->description ? entry->description : L"", _TRUNCATE);
@@ -1639,6 +1768,12 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
               entry->secondary_command ? entry->secondary_command : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[FORM_SECONDARY_ARGUMENTS_INDEX], ARRAYSIZE(fs.field_values[FORM_SECONDARY_ARGUMENTS_INDEX]),
               entry->secondary_arguments ? entry->secondary_arguments : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_SOUND_INDEX], ARRAYSIZE(fs.field_values[FORM_SOUND_INDEX]),
+              entry->sound ? entry->sound : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_SUCCESS_SOUND_INDEX], ARRAYSIZE(fs.field_values[FORM_SUCCESS_SOUND_INDEX]),
+              entry->success_sound ? entry->success_sound : L"", _TRUNCATE);
+    wcsncpy_s(fs.field_values[FORM_FAILURE_SOUND_INDEX], ARRAYSIZE(fs.field_values[FORM_FAILURE_SOUND_INDEX]),
+              entry->failure_sound ? entry->failure_sound : L"", _TRUNCATE);
     wcsncpy_s(fs.field_values[FORM_CATEGORY_INDEX], ARRAYSIZE(fs.field_values[FORM_CATEGORY_INDEX]),
               entry->category ? entry->category : L"", _TRUNCATE);
     fs.script_value = entry_form_join_script((const wchar_t *const *)entry->script_lines, entry->script_count);

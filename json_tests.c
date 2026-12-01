@@ -10,7 +10,8 @@ static int write_fixture(const wchar_t *path) {
         "["
         "{\"title\":\"Research & Development\",\"category\":\"Files & Storage\",\"cardType\":\"prompt\","
         "\"promptLabel\":\"Port:\",\"promptDefault\":\"443\",\"primaryLabel\":\"Run\","
-        "\"secondaryLabel\":\"Open\",\"secondaryCommand\":\"explorer.exe\",\"secondaryArguments\":\"C:\\\\\"},"
+        "\"secondaryLabel\":\"Open\",\"secondaryCommand\":\"explorer.exe\",\"secondaryArguments\":\"C:\\\\\","
+        "\"sound\":\"sounds\\\\click.wav\",\"successSound\":\"sounds\\\\ok.wav\",\"failureSound\":\"sounds\\\\error.wav\"},"
         "{\"title\":\"Already && Escaped\",\"category\":\"Audio && Display\"}"
         "]";
     FILE *file = NULL;
@@ -62,13 +63,16 @@ int main(void) {
         wcscmp(entries.items[0].secondary_label, L"Open") != 0 ||
         wcscmp(entries.items[0].secondary_command, L"explorer.exe") != 0 ||
         wcscmp(entries.items[0].secondary_arguments, L"C:\\") != 0 ||
+        wcscmp(entries.items[0].sound, L"sounds\\click.wav") != 0 ||
+        wcscmp(entries.items[0].success_sound, L"sounds\\ok.wav") != 0 ||
+        wcscmp(entries.items[0].failure_sound, L"sounds\\error.wav") != 0 ||
         wcscmp(entries.items[1].title, L"Already && Escaped") != 0 ||
         wcscmp(entries.items[1].category, L"Audio && Display") != 0 ||
         entries.items[1].card_type[0] != L'\0') goto done;
     if (!save_entries_to_file(output_path, &entries)) goto done;
     saved = read_file(output_path);
     if (!saved || !strstr(saved, "Research & Development") || !strstr(saved, "promptLabel") ||
-        !strstr(saved, "secondaryCommand") ||
+        !strstr(saved, "secondaryCommand") || !strstr(saved, "successSound") ||
         !strstr(saved, "Already & Escaped") || strstr(saved, "Research && Development")) goto done;
     if (_wfopen_s(&protected_file, protected_path, L"wb") != 0 || !protected_file) goto done;
     if (fwrite("preserve", 1, 8, protected_file) != 8) {

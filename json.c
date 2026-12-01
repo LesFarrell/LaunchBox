@@ -59,6 +59,9 @@ void free_entry(Entry *entry) {
     free(entry->secondary_label);
     free(entry->secondary_command);
     free(entry->secondary_arguments);
+    free(entry->sound);
+    free(entry->success_sound);
+    free(entry->failure_sound);
     memset(entry, 0, sizeof(*entry));
 }
 
@@ -451,6 +454,15 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
         } else if (strcmp(key, "secondaryArguments") == 0) {
             entry->secondary_arguments = parse_json_string_w(p);
             ok = entry->secondary_arguments != NULL;
+        } else if (strcmp(key, "sound") == 0) {
+            entry->sound = parse_json_string_w(p);
+            ok = entry->sound != NULL;
+        } else if (strcmp(key, "successSound") == 0) {
+            entry->success_sound = parse_json_string_w(p);
+            ok = entry->success_sound != NULL;
+        } else if (strcmp(key, "failureSound") == 0) {
+            entry->failure_sound = parse_json_string_w(p);
+            ok = entry->failure_sound != NULL;
         } else if (strcmp(key, "runHidden") == 0) {
             ok = parse_bool_value(p, &entry->run_hidden);
         } else if (strcmp(key, "keepOpen") == 0) {
@@ -486,10 +498,14 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
     if (!entry->secondary_label) entry->secondary_label = wcsdup_local(L"");
     if (!entry->secondary_command) entry->secondary_command = wcsdup_local(L"");
     if (!entry->secondary_arguments) entry->secondary_arguments = wcsdup_local(L"");
+    if (!entry->sound) entry->sound = wcsdup_local(L"");
+    if (!entry->success_sound) entry->success_sound = wcsdup_local(L"");
+    if (!entry->failure_sound) entry->failure_sound = wcsdup_local(L"");
     if (!(entry->category && entry->title && entry->description && entry->command && entry->arguments &&
           entry->working_directory && entry->script_file && entry->rss_url && entry->card_type &&
           entry->prompt_label && entry->prompt_default && entry->primary_label && entry->secondary_label &&
-          entry->secondary_command && entry->secondary_arguments)) return false;
+          entry->secondary_command && entry->secondary_arguments && entry->sound &&
+          entry->success_sound && entry->failure_sound)) return false;
     return escape_drawtext_ampersands(&entry->category) &&
            escape_drawtext_ampersands(&entry->title);
 }
@@ -722,6 +738,12 @@ bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) 
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_command ? entry->secondary_command : L"");
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"secondaryArguments\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_arguments ? entry->secondary_arguments : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"sound\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->sound ? entry->sound : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"successSound\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->success_sound ? entry->success_sound : L"");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"failureSound\": ");
+        ok = ok && buf_append_json_string(&buf, &len, &cap, entry->failure_sound ? entry->failure_sound : L"");
         ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"workingDirectory\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->working_directory);
         ok = ok && buf_append_str(&buf, &len, &cap, entry->run_hidden ? ",\r\n    \"runHidden\": true" : ",\r\n    \"runHidden\": false");

@@ -76,6 +76,9 @@ Common fields:
 | **Working Dir** | Starting directory; relative paths are resolved from the configuration folder |
 | **RSS Feed URL** | Optional RSS/Atom source for a news card |
 | **Card Type** | Selects normal, monitor, prompt, split, toggle, or other built-in behaviour |
+| **Activation Sound** | Optional WAV played when the card is activated |
+| **Success Sound** | Optional WAV played after Windows successfully starts the action |
+| **Failure Sound** | Optional WAV played when the action cannot be started |
 | **Category** | Existing or new category name |
 | **Script** | Embedded PowerShell, one line per JSON array element when saved |
 
@@ -87,6 +90,53 @@ Options:
 - **Confirm Before Launch** displays a confirmation before executing the action.
 
 The editor shows additional fields when **Prompt Action** or **Split Action** is selected.
+Each sound row includes **Browse** and **Play** controls. Browse stores the selected file path;
+relative paths entered manually are resolved from the active configuration folder.
+
+## Card sounds
+
+LaunchBox can play asynchronous WAV sounds for any card:
+
+- `sound` plays as soon as the card is activated.
+- `successSound` plays when Windows successfully starts the card action.
+- `failureSound` plays when the action cannot be started.
+
+Choose the files in **Edit Card**, or configure them directly:
+
+```json
+{
+  "title": "Restart OptoNav Stack",
+  "description": "Restart the OptoNav services",
+  "category": "OptoNav",
+  "cardType": "",
+  "command": "powershell.exe",
+  "arguments": "-NoProfile -File scripts\\restart-optonav.ps1",
+  "sound": "sounds\\activate.wav",
+  "successSound": "sounds\\success.wav",
+  "failureSound": "sounds\\error.wav"
+}
+```
+
+Only WAV playback is supported. Playback is non-blocking, and starting a later sound stops an
+earlier sound that is still playing. To mute or enable all card sounds, right-click an empty part
+of the LaunchBox window and choose **Mute Card Sounds** or **Enable Card Sounds**. This preference
+is saved in `launchbox_window.ini`.
+
+### Sound-only card
+
+Select **Sound Only** or use `"cardType": "sound"`. The card plays its activation sound without
+running a command:
+
+```json
+{
+  "title": "Play Alert",
+  "description": "Play the support alert tone",
+  "category": "Audio",
+  "sortOrder": 10,
+  "cardType": "sound",
+  "sound": "sounds\\support-alert.wav"
+}
+```
 
 ## Basic JSON card
 
@@ -317,6 +367,7 @@ All four processes and port 6001 must be available for the card to report **Heal
 | Wi-Fi Status | `wifi` | Not required |
 | Storage Free | `storage` | Drive or folder path |
 | Event Log Summary | `events` | Event channel such as `System` |
+| Sound Only | `sound` | No command; plays the configured activation WAV |
 
 Monitor and status cards refresh automatically. Clicking one either refreshes it or opens its associated Windows tool, depending on the type.
 
@@ -457,7 +508,7 @@ Place `collect-diagnostics.ps1` in the `scripts` folder beside the active config
 ## Configuration and portability
 
 - `launchbox.json` contains card definitions.
-- `launchbox_window.ini` stores window size, category order, collapse state, colours, and category font size.
+- `launchbox_window.ini` stores window size, category order, collapse state, colours, category font size, and the global sound mute preference.
 - The `scripts` directory belongs beside the active configuration file, not necessarily beside the executable.
 - Relative working directories are resolved from the active configuration file's folder.
 - File-based script references are relative, allowing the configuration and scripts folder to be moved together.

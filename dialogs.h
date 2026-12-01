@@ -31,6 +31,7 @@ int show_context_menu(HWND owner, const Palette *colors, int screen_x, int scree
    category_names lists existing categories to offer in the Category combo box
    (the user can still type a brand-new name). */
 bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
-                          const wchar_t *const *category_names, int category_count);
+                          const wchar_t *const *category_names, int category_count,
+                          const wchar_t *config_path);
 
 #endif
