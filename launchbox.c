@@ -60,6 +60,7 @@
 #define WM_APP_LIVE_CARD_UPDATED (WM_APP + 5)
 
 #define IDC_CATEGORY_COMBO 1001
+#define CATEGORY_COMBO_LIST_SUBCLASS_ID 1002
 
 #define RSS_MAX_ITEMS 20
 #define RSS_CYCLE_TIMER_ID 2
@@ -227,6 +228,8 @@ enum {
     CATEGORY_COMBO_W = 240,
     CATEGORY_COMBO_H = 300,
     CATEGORY_COMBO_TOP = 16,
+    CATEGORY_COMBO_ITEM_H = 24,
+    CATEGORY_COMBO_BUTTON_W = 28,
     SCROLLBAR_W = 12,
     SCROLLBAR_GAP = 10,
     SCROLLBAR_THUMB_MIN_H = 36,
@@ -364,8 +367,13 @@ static void set_scroll_y(AppState *app, int scroll_y);
 static void ensure_category_cards_visible(AppState *app, int category_index);
 static void refresh_category_combo(AppState *app);
 static void position_category_combo(AppState *app);
+static bool create_category_combo(AppState *app, HINSTANCE instance);
+static void jump_to_selected_category(AppState *app);
+static bool draw_category_combo_item(AppState *app, const DRAWITEMSTRUCT *draw);
 static LRESULT CALLBACK category_combo_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                                  UINT_PTR subclass_id, DWORD_PTR ref_data);
+static LRESULT CALLBACK category_combo_list_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                                      UINT_PTR subclass_id, DWORD_PTR ref_data);
 static void recalc_layout(AppState *app, int client_w, int client_h);
 static uint32_t hash_wstr_ci(const wchar_t *text);
 static bool acquire_single_instance(AppState *app);
@@ -1873,7 +1881,7 @@ static void refresh_category_combo(AppState *app) {
     }
     SendMessageW(app->category_combo, CB_SETCURSEL, 0, 0);
     SendMessageW(app->category_combo, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(app->category_combo, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+    InvalidateRect(app->category_combo, NULL, FALSE);
 }
 
 static void position_category_combo(AppState *app) {
@@ -1883,7 +1891,9 @@ static void position_category_combo(AppState *app) {
 
     width = min_i(CATEGORY_COMBO_W, max_i(150, app->form_w - MARGIN * 2));
     left = max_i(MARGIN, app->form_w - MARGIN - width);
-    MoveWindow(app->category_combo, left, CATEGORY_COMBO_TOP, width, CATEGORY_COMBO_H, TRUE);
+    SetWindowPos(app->category_combo, NULL, left, CATEGORY_COMBO_TOP, width, CATEGORY_COMBO_H,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+    InvalidateRect(app->category_combo, NULL, FALSE);
 }
 
 static int get_scroll_area_right(const AppState *app) {
@@ -5810,13 +5820,25 @@ static void search_end(AppState *app) {
     if (app->category_combo) ShowWindow(app->category_combo, SW_SHOW);
 }
 
+static wchar_t *get_category_combo_item_text(HWND combo, int item) {
+    LRESULT length;
+    wchar_t *text;
+
+    if (item == CB_ERR) return NULL;
+    length = SendMessageW(combo, CB_GETLBTEXTLEN, item, 0);
+    if (length == CB_ERR) return NULL;
+
+    text = (wchar_t *)calloc((size_t)length + 1, sizeof(wchar_t));
+    if (text) SendMessageW(combo, CB_GETLBTEXT, item, (LPARAM)text);
+    return text;
+}
+
 static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
     RECT rect;
     RECT text_rect;
     RECT button_rect;
     int selection;
-    LRESULT text_length;
-    wchar_t *text_value = NULL;
+    wchar_t *text_value;
     bool active;
     HBRUSH arrow_brush;
     HPEN arrow_pen;
@@ -5833,7 +5855,7 @@ static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
     FrameRect(hdc, &rect, active ? app->brush_accent : app->brush_border);
 
     button_rect = rect;
-    button_rect.left = max_i(rect.left, rect.right - 28);
+    button_rect.left = max_i(rect.left, rect.right - CATEGORY_COMBO_BUTTON_W);
     FillRect(hdc, &button_rect, active ? app->brush_bg_card_hov : app->brush_bg_card);
     {
         HPEN divider = CreatePen(PS_SOLID, 1, app->colors.border);
@@ -5845,14 +5867,7 @@ static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
     }
 
     selection = (int)SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
-    if (selection != CB_ERR) {
-        text_length = SendMessageW(hwnd, CB_GETLBTEXTLEN, selection, 0);
-        if (text_length != CB_ERR) {
-            text_value = (wchar_t *)calloc((size_t)text_length + 1, sizeof(wchar_t));
-            if (text_value) SendMessageW(hwnd, CB_GETLBTEXT, selection, (LPARAM)text_value);
-        }
-    }
-
+    text_value = get_category_combo_item_text(hwnd, selection);
     if (text_value) {
         text_rect = rect;
         text_rect.left += 9;
@@ -5885,6 +5900,29 @@ static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
     DeleteObject(arrow_brush);
 }
 
+static void paint_category_combo_buffered(HWND hwnd, HDC hdc, AppState *app) {
+    RECT rect;
+    HDC memdc;
+    HBITMAP bitmap = NULL;
+    HGDIOBJ old_bitmap = NULL;
+
+    GetClientRect(hwnd, &rect);
+    memdc = CreateCompatibleDC(hdc);
+    if (memdc) bitmap = CreateCompatibleBitmap(hdc, rect.right, rect.bottom);
+    if (bitmap) old_bitmap = SelectObject(memdc, bitmap);
+
+    if (memdc && bitmap && old_bitmap) {
+        draw_category_combo_control(hwnd, memdc, app);
+        BitBlt(hdc, 0, 0, rect.right, rect.bottom, memdc, 0, 0, SRCCOPY);
+        SelectObject(memdc, old_bitmap);
+    } else {
+        draw_category_combo_control(hwnd, hdc, app);
+    }
+
+    if (bitmap) DeleteObject(bitmap);
+    if (memdc) DeleteDC(memdc);
+}
+
 static LRESULT CALLBACK category_combo_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
                                                  UINT_PTR subclass_id, DWORD_PTR ref_data) {
     AppState *app = (AppState *)ref_data;
@@ -5895,20 +5933,8 @@ static LRESULT CALLBACK category_combo_subclass(HWND hwnd, UINT msg, WPARAM wPar
             return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps;
-            RECT rect;
             HDC hdc = BeginPaint(hwnd, &ps);
-            HDC memdc;
-            HBITMAP bitmap;
-            HGDIOBJ old_bitmap;
-            GetClientRect(hwnd, &rect);
-            memdc = CreateCompatibleDC(hdc);
-            bitmap = CreateCompatibleBitmap(hdc, rect.right, rect.bottom);
-            old_bitmap = SelectObject(memdc, bitmap);
-            draw_category_combo_control(hwnd, memdc, app);
-            BitBlt(hdc, 0, 0, rect.right, rect.bottom, memdc, 0, 0, SRCCOPY);
-            SelectObject(memdc, old_bitmap);
-            DeleteObject(bitmap);
-            DeleteDC(memdc);
+            paint_category_combo_buffered(hwnd, hdc, app);
             EndPaint(hwnd, &ps);
             return 0;
         }
@@ -5921,7 +5947,7 @@ static LRESULT CALLBACK category_combo_subclass(HWND hwnd, UINT msg, WPARAM wPar
         case WM_LBUTTONUP:
         case CB_SHOWDROPDOWN: {
             LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
-            RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            InvalidateRect(hwnd, NULL, FALSE);
             return result;
         }
         case WM_NCDESTROY:
@@ -5929,6 +5955,125 @@ static LRESULT CALLBACK category_combo_subclass(HWND hwnd, UINT msg, WPARAM wPar
             break;
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+static LRESULT CALLBACK category_combo_list_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                                      UINT_PTR subclass_id, DWORD_PTR ref_data) {
+    AppState *app = (AppState *)ref_data;
+    if (msg == WM_ERASEBKGND) {
+        RECT rect;
+        GetClientRect(hwnd, &rect);
+        FillRect((HDC)wParam, &rect, app->brush_bg_card);
+        return 1;
+    }
+    if (msg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, category_combo_list_subclass, subclass_id);
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+static void jump_to_selected_category(AppState *app) {
+    int selection;
+    int category_index;
+
+    selection = (int)SendMessageW(app->category_combo, CB_GETCURSEL, 0, 0);
+    category_index = selection - 1; /* Item zero is the prompt. */
+    if (category_index >= 0 && category_index < app->category_count) {
+        set_scroll_y(app, app->categories[category_index].rect.top - MARGIN);
+        InvalidateRect(app->hwnd, NULL, FALSE);
+    }
+
+    SendMessageW(app->category_combo, CB_SETCURSEL, 0, 0);
+    SetFocus(app->hwnd);
+}
+
+static void paint_category_combo_item(HDC hdc, const RECT *rect, AppState *app,
+                                      const wchar_t *text, UINT item_id, UINT state) {
+    RECT text_rect = *rect;
+    HBRUSH background = (state & ODS_SELECTED) ? app->brush_bg_card_hov : app->brush_bg_card;
+    COLORREF text_color = (item_id == 0) ? app->colors.text_muted : app->colors.text_prim;
+    HGDIOBJ old_font;
+
+    FillRect(hdc, rect, background);
+    old_font = SelectObject(hdc, app->font_card_title);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, text_color);
+    text_rect.left += 8;
+    text_rect.right -= 6;
+    DrawTextW(hdc, text, -1, &text_rect,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(hdc, old_font);
+}
+
+static bool draw_category_combo_item(AppState *app, const DRAWITEMSTRUCT *draw) {
+    wchar_t *text;
+    RECT paint_rect = draw->rcItem;
+    HDC paint_dc = draw->hDC;
+    HDC memdc = NULL;
+    HBITMAP bitmap = NULL;
+    HGDIOBJ old_bitmap = NULL;
+    int width;
+    int height;
+
+    if (!draw || draw->CtlID != IDC_CATEGORY_COMBO || draw->itemID == (UINT)-1) return false;
+
+    text = get_category_combo_item_text(draw->hwndItem, (int)draw->itemID);
+    if (!text) return true;
+
+    width = draw->rcItem.right - draw->rcItem.left;
+    height = draw->rcItem.bottom - draw->rcItem.top;
+    if (width > 0 && height > 0) {
+        memdc = CreateCompatibleDC(draw->hDC);
+        if (memdc) bitmap = CreateCompatibleBitmap(draw->hDC, width, height);
+        if (bitmap) old_bitmap = SelectObject(memdc, bitmap);
+        if (memdc && bitmap && old_bitmap) {
+            paint_dc = memdc;
+            SetRect(&paint_rect, 0, 0, width, height);
+        }
+    }
+
+    paint_category_combo_item(paint_dc, &paint_rect, app, text, draw->itemID, draw->itemState);
+    if (paint_dc == memdc) {
+        BitBlt(draw->hDC, draw->rcItem.left, draw->rcItem.top, width, height, memdc, 0, 0, SRCCOPY);
+        SelectObject(memdc, old_bitmap);
+    }
+
+    if (bitmap) DeleteObject(bitmap);
+    if (memdc) DeleteDC(memdc);
+    free(text);
+    return true;
+}
+
+static bool create_category_combo(AppState *app, HINSTANCE instance) {
+    COMBOBOXINFO combo_info;
+    HWND combo;
+
+    combo = CreateWindowExW(0, WC_COMBOBOXW, L"",
+                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST |
+                            CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+                            0, 0, CATEGORY_COMBO_W, CATEGORY_COMBO_H,
+                            app->hwnd, (HMENU)(INT_PTR)IDC_CATEGORY_COMBO, instance, NULL);
+    if (!combo) return false;
+    app->category_combo = combo;
+
+    if (!SetWindowSubclass(combo, category_combo_subclass, IDC_CATEGORY_COMBO, (DWORD_PTR)app)) {
+        DestroyWindow(combo);
+        app->category_combo = NULL;
+        return false;
+    }
+
+    memset(&combo_info, 0, sizeof(combo_info));
+    combo_info.cbSize = sizeof(combo_info);
+    if (GetComboBoxInfo(combo, &combo_info) && combo_info.hwndList) {
+        SetWindowSubclass(combo_info.hwndList, category_combo_list_subclass,
+                          CATEGORY_COMBO_LIST_SUBCLASS_ID, (DWORD_PTR)app);
+    }
+
+    SendMessageW(combo, WM_SETFONT, (WPARAM)app->font_card_title, TRUE);
+    SendMessageW(combo, CB_SETITEMHEIGHT, (WPARAM)-1, CATEGORY_COMBO_ITEM_H);
+    refresh_category_combo(app);
+    position_category_combo(app);
+    return true;
 }
 
 static void cancel_pointer_interaction(HWND hwnd, AppState *app) {
@@ -5958,21 +6103,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     AppState *app = &g_app;
     switch (msg) {
         case WM_COMMAND:
-            if (LOWORD(wParam) == IDC_CATEGORY_COMBO && HIWORD(wParam) == CBN_SELCHANGE) {
-                int selection = (int)SendMessageW(app->category_combo, CB_GETCURSEL, 0, 0);
-                int category_index = selection - 1;
-                if (category_index >= 0 && category_index < app->category_count) {
-                    set_scroll_y(app, app->categories[category_index].rect.top - MARGIN);
-                    InvalidateRect(hwnd, NULL, FALSE);
-                }
-                SendMessageW(app->category_combo, CB_SETCURSEL, 0, 0);
-                SetFocus(hwnd);
-                return 0;
-            }
-            if (LOWORD(wParam) == IDC_CATEGORY_COMBO &&
-                (HIWORD(wParam) == CBN_DROPDOWN || HIWORD(wParam) == CBN_CLOSEUP)) {
-                RedrawWindow(app->category_combo, NULL, NULL,
-                             RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
+            if (LOWORD(wParam) == IDC_CATEGORY_COMBO && HIWORD(wParam) == CBN_SELENDOK) {
+                jump_to_selected_category(app);
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -5986,36 +6118,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_DRAWITEM: {
             DRAWITEMSTRUCT *draw = (DRAWITEMSTRUCT *)lParam;
-            wchar_t *text_value;
-            LRESULT text_length;
-            RECT text_rect;
-            HBRUSH background;
-            COLORREF text_color;
-
-            if (!draw || draw->CtlID != IDC_CATEGORY_COMBO || draw->itemID == (UINT)-1) {
-                return DefWindowProcW(hwnd, msg, wParam, lParam);
-            }
-
-            text_length = SendMessageW(draw->hwndItem, CB_GETLBTEXTLEN, draw->itemID, 0);
-            if (text_length == CB_ERR) return TRUE;
-            text_value = (wchar_t *)calloc((size_t)text_length + 1, sizeof(wchar_t));
-            if (!text_value) return TRUE;
-            SendMessageW(draw->hwndItem, CB_GETLBTEXT, draw->itemID, (LPARAM)text_value);
-
-            background = (draw->itemState & ODS_SELECTED)
-                             ? app->brush_bg_card_hov
-                             : app->brush_bg_card;
-            text_color = (draw->itemID == 0) ? app->colors.text_muted : app->colors.text_prim;
-            FillRect(draw->hDC, &draw->rcItem, background);
-            SetBkMode(draw->hDC, TRANSPARENT);
-            SetTextColor(draw->hDC, text_color);
-            text_rect = draw->rcItem;
-            text_rect.left += 8;
-            text_rect.right -= 6;
-            DrawTextW(draw->hDC, text_value, -1, &text_rect,
-                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            free(text_value);
-            return TRUE;
+            if (draw_category_combo_item(app, draw)) return TRUE;
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         case WM_CTLCOLORLISTBOX:
         case WM_CTLCOLORSTATIC: {
@@ -6741,22 +6845,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
                                  NULL, NULL, instance, NULL);
     if (!g_app.hwnd) return 1;
 
-    g_app.category_combo = CreateWindowExW(0, WC_COMBOBOXW, L"",
-                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST |
-                                           CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
-                                           0, 0, CATEGORY_COMBO_W, CATEGORY_COMBO_H,
-                                           g_app.hwnd, (HMENU)(INT_PTR)IDC_CATEGORY_COMBO, instance, NULL);
-    if (!g_app.category_combo) {
+    if (!create_category_combo(&g_app, instance)) {
         show_error_box(L"LaunchBox Error", L"Failed to create the category list.");
         DestroyWindow(g_app.hwnd);
         return 1;
     }
-    SetWindowSubclass(g_app.category_combo, category_combo_subclass,
-                      IDC_CATEGORY_COMBO, (DWORD_PTR)&g_app);
-    SendMessageW(g_app.category_combo, WM_SETFONT, (WPARAM)g_app.font_card_title, TRUE);
-    SendMessageW(g_app.category_combo, CB_SETITEMHEIGHT, (WPARAM)-1, 24);
-    refresh_category_combo(&g_app);
-    position_category_combo(&g_app);
 
     SetTimer(g_app.hwnd, RSS_CYCLE_TIMER_ID, RSS_CYCLE_MS, NULL);
     SetTimer(g_app.hwnd, MONITOR_TIMER_ID, MONITOR_SAMPLE_MS, NULL);
