@@ -4,18 +4,18 @@
 #include <windows.h>
 
 typedef struct {
-    COLORREF bg_dark;
-    COLORREF bg_card;
-    COLORREF bg_card_hov;
-    COLORREF accent;
-    COLORREF accent_hov;
-    COLORREF admin_bg;
-    COLORREF admin_text;
-    COLORREF admin_border;
-    COLORREF text_prim;
-    COLORREF text_muted;
-    COLORREF text_mono;
-    COLORREF border;
+    COLORREF application_background;
+    COLORREF card_background;
+    COLORREF card_hover_background;
+    COLORREF primary_accent;
+    COLORREF hover_accent;
+    COLORREF admin_badge_background;
+    COLORREF admin_badge_text;
+    COLORREF admin_badge_border;
+    COLORREF primary_text;
+    COLORREF muted_text;
+    COLORREF monospace_text;
+    COLORREF interface_border;
 } Palette;
 
 #endif

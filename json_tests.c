@@ -48,12 +48,29 @@ int main(void) {
     const wchar_t *output_path = L"json_test_output.tmp";
     const wchar_t *protected_path = L"json_test_protected.tmp";
     EntryList entries = {0};
+    EntryList reloaded = {0};
+    Palette colors = {0};
+    Palette reloaded_colors = {0};
+    bool needs_save = false;
     char *saved = NULL;
     char *preserved = NULL;
     FILE *protected_file = NULL;
     int passed = 0;
+    colors.application_background = RGB(0x1A, 0x1D, 0x23);
+    colors.card_background = RGB(0x25, 0x28, 0x30);
+    colors.card_hover_background = RGB(0x2E, 0x32, 0x3C);
+    colors.primary_accent = RGB(0x3B, 0x82, 0xF6);
+    colors.hover_accent = RGB(0x60, 0xA5, 0xFA);
+    colors.admin_badge_background = RGB(0x4A, 0x1F, 0x24);
+    colors.admin_badge_text = RGB(0xB9, 0x9A, 0x55);
+    colors.admin_badge_border = RGB(0x63, 0x2C, 0x32);
+    colors.primary_text = RGB(0xE5, 0xE7, 0xEB);
+    colors.muted_text = RGB(0x6B, 0x72, 0x80);
+    colors.monospace_text = RGB(0x86, 0xEF, 0xAC);
+    colors.interface_border = RGB(0x37, 0x40, 0x4E);
     if (!write_fixture(input_path)) goto done;
-    if (load_entries_from_file(input_path, &entries) != JSON_LOAD_OK || entries.count != 2) goto done;
+    if (load_config_from_file(input_path, &entries, &colors, &needs_save) != JSON_LOAD_OK ||
+        entries.count != 2 || !needs_save) goto done;
     if (wcscmp(entries.items[0].title, L"Research && Development") != 0 ||
         wcscmp(entries.items[0].category, L"Files && Storage") != 0 ||
         wcscmp(entries.items[0].card_type, L"prompt") != 0 ||
@@ -69,11 +86,17 @@ int main(void) {
         wcscmp(entries.items[1].title, L"Already && Escaped") != 0 ||
         wcscmp(entries.items[1].category, L"Audio && Display") != 0 ||
         entries.items[1].card_type[0] != L'\0') goto done;
-    if (!save_entries_to_file(output_path, &entries)) goto done;
+    if (!save_config_to_file(output_path, &entries, &colors)) goto done;
     saved = read_file(output_path);
     if (!saved || !strstr(saved, "Research & Development") || !strstr(saved, "promptLabel") ||
         !strstr(saved, "secondaryCommand") || !strstr(saved, "successSound") ||
-        !strstr(saved, "Already & Escaped") || strstr(saved, "Research && Development")) goto done;
+        !strstr(saved, "Already & Escaped") || strstr(saved, "Research && Development") ||
+        !strstr(saved, "\"colors\"") || !strstr(saved, "\"cards\"") ||
+        !strstr(saved, "\"primaryAccent\": \"#3B82F6\"")) goto done;
+    needs_save = true;
+    if (load_config_from_file(output_path, &reloaded, &reloaded_colors, &needs_save) != JSON_LOAD_OK ||
+        reloaded.count != 2 || needs_save || reloaded_colors.primary_accent != colors.primary_accent ||
+        reloaded_colors.primary_text != colors.primary_text) goto done;
     if (_wfopen_s(&protected_file, protected_path, L"wb") != 0 || !protected_file) goto done;
     if (fwrite("preserve", 1, 8, protected_file) != 8) {
         fclose(protected_file);
@@ -86,7 +109,7 @@ int main(void) {
     }
     protected_file = NULL;
     if (!SetFileAttributesW(protected_path, FILE_ATTRIBUTE_READONLY)) goto done;
-    if (save_entries_to_file(protected_path, &entries)) goto done;
+    if (save_config_to_file(protected_path, &entries, &colors)) goto done;
     preserved = read_file(protected_path);
     if (!preserved || strcmp(preserved, "preserve") != 0) goto done;
     passed = 1;
@@ -96,6 +119,7 @@ done:
     free(saved);
     free(preserved);
     free_entries(&entries);
+    free_entries(&reloaded);
     _wremove(input_path);
     _wremove(output_path);
     SetFileAttributesW(protected_path, FILE_ATTRIBUTE_NORMAL);

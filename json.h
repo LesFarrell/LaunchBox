@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <windows.h>
+#include "palette.h"
 
 typedef struct {
     wchar_t *category;
@@ -47,7 +48,9 @@ typedef enum {
 
 void free_entry(Entry *entry);
 void free_entries(EntryList *list);
-JsonLoadStatus load_entries_from_file(const wchar_t *config_path, EntryList *out_entries);
-bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries);
+JsonLoadStatus load_config_from_file(const wchar_t *config_path, EntryList *out_entries,
+                                     Palette *colors, bool *out_needs_save);
+bool save_config_to_file(const wchar_t *config_path, const EntryList *entries,
+                         const Palette *colors);
 
 #endif

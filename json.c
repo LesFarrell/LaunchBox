@@ -510,15 +510,13 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
            escape_drawtext_ampersands(&entry->title);
 }
 
-static bool parse_entries_json(const char *json, EntryList *list) {
-    JsonParser p;
-    p.cur = json;
-    if (!consume_char(&p, '[')) return false;
-    skip_ws(&p);
-    if (consume_char(&p, ']')) return true;
+static bool parse_entries_array(JsonParser *p, EntryList *list) {
+    if (!consume_char(p, '[')) return false;
+    skip_ws(p);
+    if (consume_char(p, ']')) return true;
     while (true) {
         Entry entry;
-        if (!parse_entry_object(&p, &entry)) {
+        if (!parse_entry_object(p, &entry)) {
             free_entry(&entry);
             return false;
         }
@@ -526,11 +524,140 @@ static bool parse_entries_json(const char *json, EntryList *list) {
             free_entry(&entry);
             return false;
         }
-        skip_ws(&p);
-        if (consume_char(&p, ']')) break;
-        if (!consume_char(&p, ',')) return false;
+        skip_ws(p);
+        if (consume_char(p, ']')) break;
+        if (!consume_char(p, ',')) return false;
     }
     return true;
+}
+
+enum {
+    COLOR_APPLICATION_BACKGROUND = 1u << 0,
+    COLOR_CARD_BACKGROUND = 1u << 1,
+    COLOR_CARD_HOVER_BACKGROUND = 1u << 2,
+    COLOR_PRIMARY_ACCENT = 1u << 3,
+    COLOR_HOVER_ACCENT = 1u << 4,
+    COLOR_ADMIN_BADGE_BACKGROUND = 1u << 5,
+    COLOR_ADMIN_BADGE_TEXT = 1u << 6,
+    COLOR_ADMIN_BADGE_BORDER = 1u << 7,
+    COLOR_PRIMARY_TEXT = 1u << 8,
+    COLOR_MUTED_TEXT = 1u << 9,
+    COLOR_MONOSPACE_TEXT = 1u << 10,
+    COLOR_INTERFACE_BORDER = 1u << 11,
+    COLOR_ALL = (1u << 12) - 1
+};
+
+static bool parse_color_value(JsonParser *p, COLORREF *out) {
+    char *text = parse_json_string_utf8(p);
+    const char *hex;
+    char *end;
+    unsigned long value;
+    if (!text) return false;
+    hex = text[0] == '#' ? text + 1 : text;
+    if (strlen(hex) != 6) {
+        free(text);
+        return false;
+    }
+    value = strtoul(hex, &end, 16);
+    if (*end != '\0') {
+        free(text);
+        return false;
+    }
+    *out = RGB((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
+    free(text);
+    return true;
+}
+
+static bool parse_colors_object(JsonParser *p, Palette *colors, unsigned *mask) {
+    if (!consume_char(p, '{')) return false;
+    skip_ws(p);
+    if (consume_char(p, '}')) return true;
+    while (true) {
+        char *key = parse_json_string_utf8(p);
+        COLORREF *destination = NULL;
+        unsigned bit = 0;
+        bool ok;
+        if (!key || !consume_char(p, ':')) {
+            free(key);
+            return false;
+        }
+        if (strcmp(key, "applicationBackground") == 0 || strcmp(key, "background") == 0) {
+            destination = &colors->application_background; bit = COLOR_APPLICATION_BACKGROUND;
+        } else if (strcmp(key, "cardBackground") == 0 || strcmp(key, "card") == 0) {
+            destination = &colors->card_background; bit = COLOR_CARD_BACKGROUND;
+        } else if (strcmp(key, "cardHoverBackground") == 0 || strcmp(key, "cardHover") == 0) {
+            destination = &colors->card_hover_background; bit = COLOR_CARD_HOVER_BACKGROUND;
+        } else if (strcmp(key, "primaryAccent") == 0 || strcmp(key, "accent") == 0) {
+            destination = &colors->primary_accent; bit = COLOR_PRIMARY_ACCENT;
+        } else if (strcmp(key, "hoverAccent") == 0 || strcmp(key, "accentHover") == 0) {
+            destination = &colors->hover_accent; bit = COLOR_HOVER_ACCENT;
+        } else if (strcmp(key, "adminBadgeBackground") == 0 || strcmp(key, "adminBackground") == 0) {
+            destination = &colors->admin_badge_background; bit = COLOR_ADMIN_BADGE_BACKGROUND;
+        } else if (strcmp(key, "adminBadgeText") == 0 || strcmp(key, "adminText") == 0) {
+            destination = &colors->admin_badge_text; bit = COLOR_ADMIN_BADGE_TEXT;
+        } else if (strcmp(key, "adminBadgeBorder") == 0 || strcmp(key, "adminBorder") == 0) {
+            destination = &colors->admin_badge_border; bit = COLOR_ADMIN_BADGE_BORDER;
+        } else if (strcmp(key, "primaryText") == 0 || strcmp(key, "text") == 0) {
+            destination = &colors->primary_text; bit = COLOR_PRIMARY_TEXT;
+        } else if (strcmp(key, "mutedText") == 0 || strcmp(key, "textMuted") == 0) {
+            destination = &colors->muted_text; bit = COLOR_MUTED_TEXT;
+        } else if (strcmp(key, "monospaceText") == 0) {
+            destination = &colors->monospace_text; bit = COLOR_MONOSPACE_TEXT;
+        } else if (strcmp(key, "interfaceBorder") == 0 || strcmp(key, "controlBorder") == 0 ||
+                   strcmp(key, "border") == 0) {
+            destination = &colors->interface_border; bit = COLOR_INTERFACE_BORDER;
+        }
+        if (destination) {
+            ok = parse_color_value(p, destination);
+            if (ok) *mask |= bit;
+        } else {
+            ok = skip_json_value(p);
+        }
+        free(key);
+        if (!ok) return false;
+        skip_ws(p);
+        if (consume_char(p, '}')) return true;
+        if (!consume_char(p, ',')) return false;
+    }
+}
+
+static bool parse_config_json(const char *json, EntryList *list, Palette *colors,
+                              bool *needs_save) {
+    JsonParser p;
+    bool found_cards = false;
+    unsigned color_mask = 0;
+    p.cur = json;
+    skip_ws(&p);
+    if (*p.cur == '[') {
+        *needs_save = true;
+        return parse_entries_array(&p, list);
+    }
+    if (!consume_char(&p, '{')) return false;
+    skip_ws(&p);
+    if (consume_char(&p, '}')) return false;
+    while (true) {
+        char *key = parse_json_string_utf8(&p);
+        bool ok;
+        if (!key || !consume_char(&p, ':')) {
+            free(key);
+            return false;
+        }
+        if (strcmp(key, "colors") == 0) {
+            ok = parse_colors_object(&p, colors, &color_mask);
+        } else if (strcmp(key, "cards") == 0) {
+            ok = parse_entries_array(&p, list);
+            found_cards = ok;
+        } else {
+            ok = skip_json_value(&p);
+        }
+        free(key);
+        if (!ok) return false;
+        skip_ws(&p);
+        if (consume_char(&p, '}')) break;
+        if (!consume_char(&p, ',')) return false;
+    }
+    *needs_save = color_mask != COLOR_ALL;
+    return found_cards;
 }
 
 static bool read_file_utf8(const wchar_t *path, char **out_data) {
@@ -691,81 +818,105 @@ static bool write_file_utf8(const wchar_t *path, const char *data, size_t data_l
     return ok;
 }
 
-bool save_entries_to_file(const wchar_t *config_path, const EntryList *entries) {
+static bool buf_append_color(char **buf, size_t *len, size_t *cap,
+                             const char *name, COLORREF color, bool last) {
+    char line[96];
+    sprintf_s(line, sizeof(line), "    \"%s\": \"#%02X%02X%02X\"%s\r\n", name,
+              GetRValue(color), GetGValue(color), GetBValue(color), last ? "" : ",");
+    return buf_append_str(buf, len, cap, line);
+}
+
+bool save_config_to_file(const wchar_t *config_path, const EntryList *entries,
+                         const Palette *colors) {
     char *buf = NULL;
     size_t len = 0, cap = 0;
     int i;
     bool ok = true;
 
-    ok = buf_append_str(&buf, &len, &cap, "[\r\n");
+    ok = buf_append_str(&buf, &len, &cap, "{\r\n  \"colors\": {\r\n");
+    ok = ok && buf_append_color(&buf, &len, &cap, "applicationBackground", colors->application_background, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "cardBackground", colors->card_background, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "cardHoverBackground", colors->card_hover_background, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "primaryAccent", colors->primary_accent, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "hoverAccent", colors->hover_accent, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "adminBadgeBackground", colors->admin_badge_background, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "adminBadgeText", colors->admin_badge_text, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "adminBadgeBorder", colors->admin_badge_border, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "primaryText", colors->primary_text, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "mutedText", colors->muted_text, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "monospaceText", colors->monospace_text, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "interfaceBorder", colors->interface_border, true);
+    ok = ok && buf_append_str(&buf, &len, &cap, "  },\r\n  \"cards\": [\r\n");
     for (i = 0; ok && i < entries->count; ++i) {
         const Entry *entry = &entries->items[i];
         int j;
         char sort_order_text[32];
-        ok = ok && buf_append_str(&buf, &len, &cap, "  {\r\n    \"title\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, "    {\r\n      \"title\": ");
         ok = ok && buf_append_drawtext_json_string(&buf, &len, &cap, entry->title);
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"description\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"description\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->description);
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"category\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"category\": ");
         ok = ok && buf_append_drawtext_json_string(&buf, &len, &cap, entry->category);
         sprintf_s(sort_order_text, sizeof(sort_order_text),
-                  ",\r\n    \"sortOrder\": %d", entry->sort_order);
+                  ",\r\n      \"sortOrder\": %d", entry->sort_order);
         ok = ok && buf_append_str(&buf, &len, &cap, sort_order_text);
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"command\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"command\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->command);
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"arguments\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"arguments\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->arguments);
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"script\": [");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"script\": [");
         for (j = 0; ok && j < entry->script_count; ++j) {
             if (j > 0) ok = ok && buf_append_str(&buf, &len, &cap, ", ");
             ok = ok && buf_append_json_string(&buf, &len, &cap, entry->script_lines[j]);
         }
-        ok = ok && buf_append_str(&buf, &len, &cap, "],\r\n    \"scriptFile\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, "],\r\n      \"scriptFile\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->script_file);
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"rssUrl\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"rssUrl\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->rss_url ? entry->rss_url : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"cardType\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"cardType\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->card_type ? entry->card_type : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"promptLabel\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"promptLabel\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->prompt_label ? entry->prompt_label : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"promptDefault\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"promptDefault\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->prompt_default ? entry->prompt_default : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"primaryLabel\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"primaryLabel\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->primary_label ? entry->primary_label : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"secondaryLabel\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"secondaryLabel\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_label ? entry->secondary_label : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"secondaryCommand\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"secondaryCommand\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_command ? entry->secondary_command : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"secondaryArguments\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"secondaryArguments\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->secondary_arguments ? entry->secondary_arguments : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"sound\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"sound\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->sound ? entry->sound : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"successSound\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"successSound\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->success_sound ? entry->success_sound : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"failureSound\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"failureSound\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->failure_sound ? entry->failure_sound : L"");
-        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n    \"workingDirectory\": ");
+        ok = ok && buf_append_str(&buf, &len, &cap, ",\r\n      \"workingDirectory\": ");
         ok = ok && buf_append_json_string(&buf, &len, &cap, entry->working_directory);
-        ok = ok && buf_append_str(&buf, &len, &cap, entry->run_hidden ? ",\r\n    \"runHidden\": true" : ",\r\n    \"runHidden\": false");
-        ok = ok && buf_append_str(&buf, &len, &cap, entry->keep_open ? ",\r\n    \"keepOpen\": true" : ",\r\n    \"keepOpen\": false");
-        ok = ok && buf_append_str(&buf, &len, &cap, entry->elevated ? ",\r\n    \"requiresAdmin\": true" : ",\r\n    \"requiresAdmin\": false");
-        ok = ok && buf_append_str(&buf, &len, &cap, entry->confirm_before_launch ? ",\r\n    \"confirmBeforeLaunch\": true\r\n  }" : ",\r\n    \"confirmBeforeLaunch\": false\r\n  }");
+        ok = ok && buf_append_str(&buf, &len, &cap, entry->run_hidden ? ",\r\n      \"runHidden\": true" : ",\r\n      \"runHidden\": false");
+        ok = ok && buf_append_str(&buf, &len, &cap, entry->keep_open ? ",\r\n      \"keepOpen\": true" : ",\r\n      \"keepOpen\": false");
+        ok = ok && buf_append_str(&buf, &len, &cap, entry->elevated ? ",\r\n      \"requiresAdmin\": true" : ",\r\n      \"requiresAdmin\": false");
+        ok = ok && buf_append_str(&buf, &len, &cap, entry->confirm_before_launch ? ",\r\n      \"confirmBeforeLaunch\": true\r\n    }" : ",\r\n      \"confirmBeforeLaunch\": false\r\n    }");
         ok = ok && buf_append_str(&buf, &len, &cap, (i + 1 < entries->count) ? ",\r\n" : "\r\n");
     }
-    ok = ok && buf_append_str(&buf, &len, &cap, "]\r\n");
+    ok = ok && buf_append_str(&buf, &len, &cap, "  ]\r\n}\r\n");
 
     if (ok) ok = write_file_utf8(config_path, buf, len);
     free(buf);
     return ok;
 }
 
-JsonLoadStatus load_entries_from_file(const wchar_t *config_path, EntryList *out_entries) {
+JsonLoadStatus load_config_from_file(const wchar_t *config_path, EntryList *out_entries,
+                                     Palette *colors, bool *out_needs_save) {
     char *json = NULL;
     EntryList new_list = {0};
     if (!read_file_utf8(config_path, &json)) {
         return JSON_LOAD_READ_ERROR;
     }
-    if (!parse_entries_json(json, &new_list)) {
+    bool needs_save = false;
+    if (!parse_config_json(json, &new_list, colors, &needs_save)) {
         free(json);
         free_entries(&new_list);
         return JSON_LOAD_PARSE_ERROR;
@@ -777,5 +928,6 @@ JsonLoadStatus load_entries_from_file(const wchar_t *config_path, EntryList *out
     }
     free_entries(out_entries);
     *out_entries = new_list;
+    if (out_needs_save) *out_needs_save = needs_save;
     return JSON_LOAD_OK;
 }

@@ -177,11 +177,15 @@ typedef struct {
     wchar_t *target;
     bool running;
     bool cpu_ready;
+    DWORD pid;
     DWORD process_count;
     ULONGLONG working_set;
     ULONGLONG previous_process_time;
     ULONGLONG previous_sample_tick;
     double cpu_percent;
+    double cpu_history[MONITOR_HISTORY];
+    double memory_history[MONITOR_HISTORY];
+    int history_count;
 } ProcessState;
 
 typedef struct {
@@ -1024,8 +1028,28 @@ static void free_website_states(AppState *app) {
 }
 
 static void process_target_name(const wchar_t *target, wchar_t *name, size_t name_count) {
-    const wchar_t *base = target ? PathFindFileNameW(target) : L"";
+    wchar_t path[MAX_PATH];
+    const wchar_t *start = target ? target : L"";
+    const wchar_t *end;
+    const wchar_t *base;
     wchar_t *extension;
+    size_t length;
+
+    while (*start && iswspace(*start)) start++;
+    if (*start == L'"') {
+        start++;
+        end = wcschr(start, L'"');
+        if (!end) end = start + wcslen(start);
+    } else {
+        end = start + wcslen(start);
+        while (end > start && iswspace(end[-1])) end--;
+    }
+    length = (size_t)(end - start);
+    if (length >= ARRAY_COUNT(path)) length = ARRAY_COUNT(path) - 1;
+    wmemcpy(path, start, length);
+    path[length] = L'\0';
+
+    base = PathFindFileNameW(path);
     wcscpy_s(name, name_count, base);
     extension = PathFindExtensionW(name);
     if (extension && _wcsicmp(extension, L".exe") == 0) *extension = L'\0';
@@ -1066,6 +1090,7 @@ static void sample_process_state(AppState *app, ProcessState *state) {
     ULONGLONG working_set = 0;
     ULONGLONG now = GetTickCount64();
     DWORD count = 0;
+    DWORD pid = 0;
     snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot != INVALID_HANDLE_VALUE) {
         memset(&process, 0, sizeof(process));
@@ -1076,6 +1101,7 @@ static void sample_process_state(AppState *app, ProcessState *state) {
                 process_target_name(process.szExeFile, name, ARRAY_COUNT(name));
                 if (_wcsicmp(name, state->target) == 0) {
                     HANDLE handle;
+                    if (pid == 0) pid = process.th32ProcessID;
                     count++;
                     handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
                                          FALSE, process.th32ProcessID);
@@ -1106,11 +1132,24 @@ static void sample_process_state(AppState *app, ProcessState *state) {
         state->cpu_percent = 0.0;
     }
     state->running = count > 0;
+    state->pid = pid;
     state->process_count = count;
     state->working_set = working_set;
     state->previous_process_time = process_time;
     state->previous_sample_tick = now;
     state->cpu_ready = count > 0;
+    if (state->history_count == MONITOR_HISTORY) {
+        memmove(state->cpu_history, state->cpu_history + 1,
+                sizeof(state->cpu_history) - sizeof(state->cpu_history[0]));
+        memmove(state->memory_history, state->memory_history + 1,
+                sizeof(state->memory_history) - sizeof(state->memory_history[0]));
+        state->cpu_history[MONITOR_HISTORY - 1] = state->cpu_percent;
+        state->memory_history[MONITOR_HISTORY - 1] = (double)working_set / (1024.0 * 1024.0);
+    } else {
+        state->cpu_history[state->history_count] = state->cpu_percent;
+        state->memory_history[state->history_count] = (double)working_set / (1024.0 * 1024.0);
+        state->history_count++;
+    }
 }
 
 static void sample_process_states(AppState *app) {
@@ -1141,8 +1180,7 @@ static bool is_live_card_type(const wchar_t *type) {
                     _wcsicmp(type, L"battery") == 0 ||
                     _wcsicmp(type, L"wifi") == 0 ||
                     _wcsicmp(type, L"storage") == 0 ||
-                    _wcsicmp(type, L"events") == 0 ||
-                    _wcsicmp(type, L"optonav-health") == 0);
+                    _wcsicmp(type, L"events") == 0);
 }
 
 static LiveCardState *find_live_card_state(AppState *app, const wchar_t *type,
@@ -1374,57 +1412,6 @@ static void run_event_check(LiveCardResult *result) {
     swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"%ls log  \x00B7  last 24 hours", channel);
 }
 
-static void run_optonav_health_check(LiveCardResult *result) {
-    static const wchar_t *const expected[] = {
-        L"optonav-ui.exe", L"MariaServiceHoster.exe", L"CoreController.exe", L"elevation_server.exe"
-    };
-    bool found[ARRAY_COUNT(expected)] = {false};
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    PROCESSENTRY32W process;
-    DWORD table_size = 0;
-    MIB_TCPTABLE_OWNER_PID *table = NULL;
-    bool port_listening = false;
-    int running = 0;
-    int i;
-
-    if (snapshot != INVALID_HANDLE_VALUE) {
-        memset(&process, 0, sizeof(process));
-        process.dwSize = sizeof(process);
-        if (Process32FirstW(snapshot, &process)) {
-            do {
-                for (i = 0; i < (int)ARRAY_COUNT(expected); ++i) {
-                    if (_wcsicmp(process.szExeFile, expected[i]) == 0) found[i] = true;
-                }
-            } while (Process32NextW(snapshot, &process));
-        }
-        CloseHandle(snapshot);
-    }
-    for (i = 0; i < (int)ARRAY_COUNT(expected); ++i) if (found[i]) running++;
-
-    GetExtendedTcpTable(NULL, &table_size, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
-    if (table_size > 0) table = (MIB_TCPTABLE_OWNER_PID *)malloc(table_size);
-    if (table && GetExtendedTcpTable(table, &table_size, TRUE, AF_INET,
-                                     TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR) {
-        DWORD row;
-        for (row = 0; row < table->dwNumEntries; ++row) {
-            if (ntohs((u_short)table->table[row].dwLocalPort) == 6001) {
-                port_listening = true;
-                break;
-            }
-        }
-    }
-    free(table);
-
-    result->ok = running == (int)ARRAY_COUNT(expected) && port_listening;
-    swprintf_s(result->value, ARRAY_COUNT(result->value), L"%ls  \x00B7  %d/4 components",
-               result->ok ? L"Healthy" : (running > 0 ? L"Degraded" : L"Stopped"), running);
-    swprintf_s(result->detail, ARRAY_COUNT(result->detail),
-               L"UI %ls  \x00B7  Maria %ls  \x00B7  Core %ls  \x00B7  elevation %ls  \x00B7  :6001 %ls",
-               found[0] ? L"up" : L"down", found[1] ? L"up" : L"down",
-               found[2] ? L"up" : L"down", found[3] ? L"up" : L"down",
-               port_listening ? L"open" : L"closed");
-}
-
 static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
     LiveCardRequest *request = (LiveCardRequest *)parameter;
     LiveCardResult *result = (LiveCardResult *)calloc(1, sizeof(LiveCardResult));
@@ -1435,7 +1422,6 @@ static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
         request->target = NULL;
         if (_wcsicmp(result->type, L"ping") == 0) run_ping_check(result);
         else if (_wcsicmp(result->type, L"storage") == 0) run_storage_check(result);
-        else if (_wcsicmp(result->type, L"optonav-health") == 0) run_optonav_health_check(result);
         else run_event_check(result);
         if (!PostMessageW(request->hwnd, WM_APP_LIVE_CARD_UPDATED, 0, (LPARAM)result)) {
             free(result->type);
@@ -1519,9 +1505,8 @@ static void sample_live_card_states(AppState *app) {
     for (i = 0; i < app->live_card_count; ++i) {
         LiveCardState *state = &app->live_cards[i];
         if (_wcsicmp(state->type, L"ping") == 0 || _wcsicmp(state->type, L"events") == 0 ||
-            _wcsicmp(state->type, L"storage") == 0 || _wcsicmp(state->type, L"optonav-health") == 0) {
-            int refresh_cycles = _wcsicmp(state->type, L"optonav-health") == 0 ? 5 : 30;
-            if (!state->fetching && (!state->ready || state->cycles_since_refresh >= refresh_cycles)) {
+            _wcsicmp(state->type, L"storage") == 0) {
+            if (!state->fetching && (!state->ready || state->cycles_since_refresh >= 30)) {
                 state->cycles_since_refresh = 0;
                 start_live_card_fetch(app, state);
             } else if (state->ready && !state->fetching) {
@@ -1580,18 +1565,18 @@ static COLORREF rgb_hex(unsigned r, unsigned g, unsigned b) {
 }
 
 static void init_palette(Palette *c) {
-    c->bg_dark = rgb_hex(0x1A, 0x1D, 0x23);
-    c->bg_card = rgb_hex(0x25, 0x28, 0x30);
-    c->bg_card_hov = rgb_hex(0x2E, 0x32, 0x3C);
-    c->accent = rgb_hex(0x3B, 0x82, 0xF6);
-    c->accent_hov = rgb_hex(0x60, 0xA5, 0xFA);
-    c->admin_bg = rgb_hex(0x4A, 0x1F, 0x24);
-    c->admin_text = rgb_hex(0xB9, 0x9A, 0x55);
-    c->admin_border = rgb_hex(0x63, 0x2C, 0x32);
-    c->text_prim = rgb_hex(0xE5, 0xE7, 0xEB);
-    c->text_muted = rgb_hex(0x6B, 0x72, 0x80);
-    c->text_mono = rgb_hex(0x86, 0xEF, 0xAC);
-    c->border = rgb_hex(0x37, 0x40, 0x4E);
+    c->application_background = rgb_hex(0x1A, 0x1D, 0x23);
+    c->card_background = rgb_hex(0x25, 0x28, 0x30);
+    c->card_hover_background = rgb_hex(0x2E, 0x32, 0x3C);
+    c->primary_accent = rgb_hex(0x3B, 0x82, 0xF6);
+    c->hover_accent = rgb_hex(0x60, 0xA5, 0xFA);
+    c->admin_badge_background = rgb_hex(0x4A, 0x1F, 0x24);
+    c->admin_badge_text = rgb_hex(0xB9, 0x9A, 0x55);
+    c->admin_badge_border = rgb_hex(0x63, 0x2C, 0x32);
+    c->primary_text = rgb_hex(0xE5, 0xE7, 0xEB);
+    c->muted_text = rgb_hex(0x6B, 0x72, 0x80);
+    c->monospace_text = rgb_hex(0x86, 0xEF, 0xAC);
+    c->interface_border = rgb_hex(0x37, 0x40, 0x4E);
 }
 
 static int clamp_i(int value, int min_value, int max_value) {
@@ -2327,9 +2312,17 @@ static bool create_default_config_file(const wchar_t *config_path) {
 }
 
 static bool load_entries(AppState *app, const wchar_t *config_path) {
-    JsonLoadStatus status = load_entries_from_file(config_path, &app->entries);
+    bool needs_save = false;
+    JsonLoadStatus status = load_config_from_file(config_path, &app->entries,
+                                                  &app->colors, &needs_save);
     if (status == JSON_LOAD_OK) {
-        if (sync_categories(app)) return true;
+        if (sync_categories(app)) {
+            if (needs_save && !save_config_to_file(config_path, &app->entries, &app->colors)) {
+                show_error_box(L"LaunchBox Error",
+                               L"The config loaded, but its default colours could not be saved.");
+            }
+            return true;
+        }
         show_error_box(L"LaunchBox Error", L"Failed to prepare categories.");
         return false;
     }
@@ -2341,6 +2334,10 @@ static bool load_entries(AppState *app, const wchar_t *config_path) {
         show_error_box(L"LaunchBox Error", L"Failed to parse config file.");
     }
     return false;
+}
+
+static bool save_app_config(const AppState *app) {
+    return save_config_to_file(app->config_path, &app->entries, &app->colors);
 }
 
 static bool write_all_bytes(HANDLE file, const void *data, size_t size) {
@@ -3106,8 +3103,8 @@ static void trim_display_text(wchar_t *dst, size_t dst_count, const wchar_t *src
 }
 
 static void draw_footer_button(HDC hdc, const AppState *app, const FooterButton *btn) {
-    HBRUSH brush = CreateSolidBrush(btn->hovered ? app->colors.bg_card_hov : app->colors.bg_card);
-    HPEN pen = CreatePen(PS_SOLID, 1, app->colors.border);
+    HBRUSH brush = CreateSolidBrush(btn->hovered ? app->colors.card_hover_background : app->colors.card_background);
+    HPEN pen = CreatePen(PS_SOLID, 1, app->colors.interface_border);
     HGDIOBJ old_brush = SelectObject(hdc, brush);
     HGDIOBJ old_pen = SelectObject(hdc, pen);
     Rectangle(hdc, btn->rect.left, btn->rect.top, btn->rect.right, btn->rect.bottom);
@@ -3120,7 +3117,7 @@ static void draw_footer_button(HDC hdc, const AppState *app, const FooterButton 
         RECT text_rect = btn->rect;
         if (btn->pressed) OffsetRect(&text_rect, 1, 1);
         draw_text_line(hdc, btn->label, text_rect, app->font_small,
-                       btn->hovered ? app->colors.text_prim : app->colors.text_muted,
+                       btn->hovered ? app->colors.primary_text : app->colors.muted_text,
                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 }
@@ -3174,7 +3171,7 @@ static void draw_monitor_graph(HDC hdc, const AppState *app, RECT rect,
                                const double *first, const double *second,
                                int count, double fixed_max, bool ghosted) {
     double maximum = monitor_graph_max(first, second, count, fixed_max);
-    HPEN grid_pen = CreatePen(PS_DOT, 1, app->colors.border);
+    HPEN grid_pen = CreatePen(PS_DOT, 1, app->colors.interface_border);
     HPEN old_pen = (HPEN)SelectObject(hdc, grid_pen);
     HBRUSH old_brush = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
     int middle = rect.top + (rect.bottom - rect.top) / 2;
@@ -3185,10 +3182,10 @@ static void draw_monitor_graph(HDC hdc, const AppState *app, RECT rect,
     SelectObject(hdc, old_pen);
     DeleteObject(grid_pen);
     draw_monitor_series(hdc, rect, first, count, maximum,
-                        ghosted ? app->colors.border : app->colors.accent_hov);
+                        ghosted ? app->colors.interface_border : app->colors.hover_accent);
     if (second) {
         draw_monitor_series(hdc, rect, second, count, maximum,
-                            ghosted ? app->colors.text_muted : app->colors.text_mono);
+                            ghosted ? app->colors.muted_text : app->colors.monospace_text);
     }
 }
 
@@ -3266,11 +3263,11 @@ static void draw_monitor_content(HDC hdc, const AppState *app, const Entry *entr
     }
 
     draw_text_line(hdc, value_text, value_rect, app->font_small,
-                   ghosted ? app->colors.text_muted : app->colors.text_prim,
+                   ghosted ? app->colors.muted_text : app->colors.primary_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_monitor_graph(hdc, app, graph_rect, first, second, monitor->count, fixed_max, ghosted);
     draw_text_line(hdc, footer_text, footer_rect, app->font_small,
-                   ghosted ? app->colors.border : app->colors.text_muted,
+                   ghosted ? app->colors.interface_border : app->colors.muted_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
@@ -3280,7 +3277,7 @@ static void draw_live_card_content(HDC hdc, AppState *app, const Entry *entry,
     const wchar_t *value = state ? state->value : L"Waiting for update...";
     const wchar_t *detail = state ? state->detail : L"";
     const wchar_t *footer = L"Click to refresh";
-    COLORREF value_color = app->colors.text_prim;
+    COLORREF value_color = app->colors.primary_text;
     RECT value_rect = {card_rect.left + CARD_PAD, card_rect.top + CARD_PAD + title_h + 9,
                        card_rect.right - CARD_PAD, card_rect.top + CARD_PAD + title_h + 31};
     RECT detail_rect = {card_rect.left + CARD_PAD, value_rect.bottom + 8,
@@ -3292,15 +3289,14 @@ static void draw_live_card_content(HDC hdc, AppState *app, const Entry *entry,
     else if (_wcsicmp(entry->card_type, L"wifi") == 0) footer = L"\x25B6 Click to open Wi-Fi settings";
     else if (_wcsicmp(entry->card_type, L"storage") == 0) footer = L"\x25B6 Click to open this location";
     else if (_wcsicmp(entry->card_type, L"events") == 0) footer = L"\x25B6 Click to open Event Viewer";
-    else if (_wcsicmp(entry->card_type, L"optonav-health") == 0) footer = L"\x25B6 Click to refresh stack health";
     draw_text_line(hdc, value, value_rect, app->font_card_title,
-                   ghosted ? app->colors.text_muted : value_color,
+                   ghosted ? app->colors.muted_text : value_color,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_text_line(hdc, detail, detail_rect, app->font_small,
-                   ghosted ? app->colors.border : app->colors.text_mono,
+                   ghosted ? app->colors.interface_border : app->colors.monospace_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_text_line(hdc, footer, footer_rect, app->font_small,
-                   ghosted ? app->colors.border : app->colors.text_muted,
+                   ghosted ? app->colors.interface_border : app->colors.muted_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
@@ -3331,15 +3327,73 @@ static void draw_toggle_card_content(HDC hdc, AppState *app, const Entry *entry,
     }
     value = !known ? L"Unavailable" : (enabled ? L"On" : L"Off");
     footer = !known ? L"Check the configured target" : (enabled ? L"\x25B6 Click to turn off" : L"\x25B6 Click to turn on");
-    value_color = !known ? app->colors.text_muted : (enabled ? RGB(0x4A, 0xDE, 0x80) : RGB(0xF8, 0x71, 0x71));
+    value_color = !known ? app->colors.muted_text : (enabled ? RGB(0x4A, 0xDE, 0x80) : RGB(0xF8, 0x71, 0x71));
     draw_text_line(hdc, value, value_rect, app->font_card_title,
-                   ghosted ? app->colors.text_muted : value_color,
+                   ghosted ? app->colors.muted_text : value_color,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_text_line(hdc, detail, detail_rect, app->font_small,
-                   ghosted ? app->colors.border : app->colors.text_prim,
+                   ghosted ? app->colors.interface_border : app->colors.primary_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_text_line(hdc, footer, footer_rect, app->font_small,
-                   ghosted ? app->colors.border : app->colors.text_muted,
+                   ghosted ? app->colors.interface_border : app->colors.muted_text,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+static void draw_process_content(HDC hdc, AppState *app, const Entry *entry,
+                                 RECT card_rect, int title_h, bool ghosted) {
+    ProcessState *process = find_process_state(app, entry->command, false);
+    wchar_t value_text[256];
+    wchar_t detail_text[256];
+    const wchar_t *footer_text;
+    COLORREF value_color;
+    RECT value_rect = {card_rect.left + CARD_PAD, card_rect.top + CARD_PAD + title_h + 4,
+                       card_rect.right - CARD_PAD, card_rect.top + CARD_PAD + title_h + 21};
+    RECT detail_rect = {card_rect.left + CARD_PAD, value_rect.bottom + 1,
+                        card_rect.right - CARD_PAD, value_rect.bottom + 18};
+    RECT graph_rect = {card_rect.left + CARD_PAD, detail_rect.bottom + 2,
+                       card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD - 19};
+    RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 14,
+                        card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
+
+    if (process && process->running) {
+        double memory_mb = (double)process->working_set / (1024.0 * 1024.0);
+        if (process->process_count > 1) {
+            swprintf_s(value_text, ARRAY_COUNT(value_text), L"Running  \x00B7  PID %lu (+%lu)",
+                       (unsigned long)process->pid, (unsigned long)(process->process_count - 1));
+        } else {
+            swprintf_s(value_text, ARRAY_COUNT(value_text), L"Running  \x00B7  PID %lu",
+                       (unsigned long)process->pid);
+        }
+        swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"CPU %.1f%%  \x00B7  RAM %.1f MB",
+                   process->cpu_percent, memory_mb);
+        footer_text = L"\x25B6 Click to restart  \x00B7  right-click for controls";
+        value_color = RGB(0x4A, 0xDE, 0x80);
+    } else {
+        wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Stopped  \x00B7  PID --");
+        wcscpy_s(detail_text, ARRAY_COUNT(detail_text), L"CPU 0.0%  \x00B7  RAM 0.0 MB");
+        footer_text = L"\x25B6 Click to start  \x00B7  right-click for controls";
+        value_color = RGB(0xF8, 0x71, 0x71);
+    }
+
+    draw_text_line(hdc, value_text, value_rect, app->font_card_title,
+                   ghosted ? app->colors.muted_text : value_color,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    draw_text_line(hdc, detail_text, detail_rect, app->font_small,
+                   ghosted ? app->colors.interface_border : app->colors.primary_text,
+                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    if (process && process->history_count > 0) {
+        double memory_max = monitor_graph_max(process->memory_history, NULL,
+                                              process->history_count, 0.0);
+        draw_monitor_graph(hdc, app, graph_rect, process->cpu_history, NULL,
+                           process->history_count, 100.0, ghosted);
+        draw_monitor_series(hdc, graph_rect, process->memory_history,
+                            process->history_count, memory_max,
+                            ghosted ? app->colors.muted_text : app->colors.monospace_text);
+    } else {
+        draw_monitor_graph(hdc, app, graph_rect, NULL, NULL, 0, 100.0, ghosted);
+    }
+    draw_text_line(hdc, footer_text, footer_rect, app->font_small,
+                   ghosted ? app->colors.interface_border : app->colors.muted_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
@@ -3358,13 +3412,17 @@ static void draw_live_status_content(HDC hdc, AppState *app, const Entry *entry,
     wchar_t value_text[256];
     wchar_t detail_text[256];
     wchar_t footer_text[256];
-    COLORREF value_color = app->colors.text_prim;
+    COLORREF value_color = app->colors.primary_text;
     RECT value_rect = {card_rect.left + CARD_PAD, card_rect.top + CARD_PAD + title_h + 9,
                        card_rect.right - CARD_PAD, card_rect.top + CARD_PAD + title_h + 31};
     RECT detail_rect = {card_rect.left + CARD_PAD, value_rect.bottom + 8,
                         card_rect.right - CARD_PAD, value_rect.bottom + 28};
     RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 14,
                         card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
+    if (entry_is_process(entry)) {
+        draw_process_content(hdc, app, entry, card_rect, title_h, ghosted);
+        return;
+    }
     if (entry_is_website(entry)) {
         WebsiteState *website = find_website_state(app, entry->command, false);
         if (!website || !website->checked) {
@@ -3408,13 +3466,13 @@ static void draw_live_status_content(HDC hdc, AppState *app, const Entry *entry,
         }
     }
     draw_text_line(hdc, value_text, value_rect, app->font_card_title,
-                   ghosted ? app->colors.text_muted : value_color,
+                   ghosted ? app->colors.muted_text : value_color,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_text_line(hdc, detail_text, detail_rect, app->font_small,
-                   ghosted ? app->colors.border : app->colors.text_prim,
+                   ghosted ? app->colors.interface_border : app->colors.primary_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     draw_text_line(hdc, footer_text, footer_rect, app->font_small,
-                   ghosted ? app->colors.border : app->colors.text_muted,
+                   ghosted ? app->colors.interface_border : app->colors.muted_text,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
@@ -3433,21 +3491,21 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
 
     {
         RECT r = {MARGIN, 12, client.right - MARGIN, 30};
-        draw_text_line(memdc, L"LAUNCHBOX", r, app->font_title, app->colors.text_prim, DT_LEFT | DT_SINGLELINE);
+        draw_text_line(memdc, L"LAUNCHBOX", r, app->font_title, app->colors.primary_text, DT_LEFT | DT_SINGLELINE);
     }
     {
         wchar_t status[256];
         RECT r = {MARGIN, 36, client.right - MARGIN, 52};
         swprintf(status, ARRAY_COUNT(status), L"%d commands loaded  \x00B7  %d categories  \x00B7  %ls",
                  app->entries.count, app->category_count, app->config_name);
-        draw_text_line(memdc, status, r, app->font_small, app->colors.text_muted, DT_LEFT | DT_SINGLELINE);
+        draw_text_line(memdc, status, r, app->font_small, app->colors.muted_text, DT_LEFT | DT_SINGLELINE);
     }
 
     if (app->search_active) {
         RECT box = {client.right - MARGIN - 220, 17, client.right - MARGIN, 43};
         bool has_match = (app->search_match_card >= 0);
-        HBRUSH box_brush = CreateSolidBrush(app->colors.bg_card);
-        HPEN box_pen = CreatePen(PS_SOLID, 1, has_match || app->search_text[0] == L'\0' ? app->colors.accent : app->colors.border);
+        HBRUSH box_brush = CreateSolidBrush(app->colors.card_background);
+        HPEN box_pen = CreatePen(PS_SOLID, 1, has_match || app->search_text[0] == L'\0' ? app->colors.primary_accent : app->colors.interface_border);
         HGDIOBJ old_brush = SelectObject(memdc, box_brush);
         HGDIOBJ old_pen = SelectObject(memdc, box_pen);
         wchar_t label[160];
@@ -3461,16 +3519,16 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
 
         if (app->search_text[0] == L'\0') {
             swprintf(label, ARRAY_COUNT(label), L"Search\x2026 (Esc to cancel)");
-            draw_text_line(memdc, label, text_rect, app->font_small, app->colors.text_muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            draw_text_line(memdc, label, text_rect, app->font_small, app->colors.muted_text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
             swprintf(label, ARRAY_COUNT(label), L"%ls%ls", app->search_text, has_match ? L"" : L"  (no match)");
             draw_text_line(memdc, label, text_rect, app->font_small,
-                           has_match ? app->colors.text_prim : app->colors.text_muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                           has_match ? app->colors.primary_text : app->colors.muted_text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
     }
 
     {
-        HPEN pen = CreatePen(PS_SOLID, 1, app->colors.border);
+        HPEN pen = CreatePen(PS_SOLID, 1, app->colors.interface_border);
         HGDIOBJ old_pen = SelectObject(memdc, pen);
         MoveToEx(memdc, 0, HEADER_H - 1, NULL);
         LineTo(memdc, client.right, HEADER_H - 1);
@@ -3503,7 +3561,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                                                                   app->brush_bg_dark);
         cat_pen = CreatePen(is_category_ghosted ? PS_DASH : PS_SOLID,
                             is_drop_target ? 2 : 1,
-                            is_drop_target ? app->colors.accent : app->colors.border);
+                            is_drop_target ? app->colors.primary_accent : app->colors.interface_border);
         old_brush = SelectObject(memdc, cat_brush);
         old_pen = SelectObject(memdc, cat_pen);
         Rectangle(memdc, category_rect.left, category_rect.top, category_rect.right, category_rect.bottom);
@@ -3514,7 +3572,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         swprintf(label, ARRAY_COUNT(label), L"%ls %ls", category->collapsed ? L"\x25B8" : L"\x25BE", category->name);
         draw_text_line(memdc, label,
                        (RECT){category_rect.left + 10, category_rect.top, category_rect.right - 10, category_rect.bottom},
-                       app->font_category, is_category_ghosted ? app->colors.text_muted : app->colors.text_prim,
+                       app->font_category, is_category_ghosted ? app->colors.muted_text : app->colors.primary_text,
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     RestoreDC(memdc, -1);
@@ -3568,7 +3626,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         FillRect(memdc, &card_rect, card_brush);
 
         if (is_being_dragged || is_category_ghosted) {
-            HPEN drag_pen = CreatePen(PS_DASH, 1, is_category_ghosted ? app->colors.border : app->colors.accent_hov);
+            HPEN drag_pen = CreatePen(PS_DASH, 1, is_category_ghosted ? app->colors.interface_border : app->colors.hover_accent);
             HBRUSH old_brush = (HBRUSH)SelectObject(memdc, GetStockObject(NULL_BRUSH));
             HPEN old_pen = (HPEN)SelectObject(memdc, drag_pen);
             Rectangle(memdc, card_rect.left, card_rect.top, card_rect.right, card_rect.bottom);
@@ -3588,7 +3646,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         }
 
         if (app->search_active && app->search_match_card == i) {
-            HPEN match_pen = CreatePen(PS_SOLID, 2, app->colors.accent);
+            HPEN match_pen = CreatePen(PS_SOLID, 2, app->colors.primary_accent);
             HBRUSH old_brush = (HBRUSH)SelectObject(memdc, GetStockObject(NULL_BRUSH));
             HPEN old_pen = (HPEN)SelectObject(memdc, match_pen);
             Rectangle(memdc, card_rect.left, card_rect.top, card_rect.right, card_rect.bottom);
@@ -3629,7 +3687,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             };
             FillRect(memdc, &badge_rect, app->brush_admin_bg);
             FrameRect(memdc, &badge_rect, app->brush_admin_border);
-            draw_text_line(memdc, L"ADMIN", badge_text, app->font_small, app->colors.admin_text,
+            draw_text_line(memdc, L"ADMIN", badge_text, app->font_small, app->colors.admin_badge_text,
                            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             title_right = badge_rect.left - 8;
         }
@@ -3656,7 +3714,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         }
 
         draw_text_line(memdc, entry->title, (RECT){title_left, card_rect.top + CARD_PAD, title_right, card_rect.top + CARD_PAD + title_h},
-                       app->font_card_title, is_category_ghosted ? app->colors.text_muted : app->colors.text_prim,
+                       app->font_card_title, is_category_ghosted ? app->colors.muted_text : app->colors.primary_text,
                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         if (is_monitor) {
             draw_monitor_content(memdc, app, entry, card_rect, title_h, is_category_ghosted);
@@ -3724,14 +3782,14 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
 
         draw_text_block_clipped(memdc, description_text,
                                 (RECT){card_rect.left + CARD_PAD, content_top, card_rect.right - CARD_PAD, content_top + desc_h},
-                                app->font_small, is_category_ghosted ? app->colors.border :
-                                                 (is_rss ? app->colors.text_prim : app->colors.text_muted),
+                                app->font_small, is_category_ghosted ? app->colors.interface_border :
+                                                 (is_rss ? app->colors.primary_text : app->colors.muted_text),
                                 DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         if (cmd_h > 0) {
             draw_text_block_clipped(memdc, cmd_text,
                                     (RECT){card_rect.left + CARD_PAD, content_top + desc_h + desc_cmd_gap,
                                            card_rect.right - CARD_PAD, content_top + desc_h + desc_cmd_gap + cmd_h},
-                                    app->font_mono, is_category_ghosted ? app->colors.text_muted : app->colors.text_mono,
+                                    app->font_mono, is_category_ghosted ? app->colors.muted_text : app->colors.monospace_text,
                                     DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         }
         if (entry_is_split(entry)) {
@@ -3739,7 +3797,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                         card_rect.right - CARD_PAD, card_rect.bottom - 6};
             RECT primary = bar;
             RECT secondary = bar;
-            HPEN pen = CreatePen(PS_SOLID, 1, app->colors.border);
+            HPEN pen = CreatePen(PS_SOLID, 1, app->colors.interface_border);
             HGDIOBJ old_pen = SelectObject(memdc, pen);
             primary.right = (bar.left + bar.right) / 2;
             secondary.left = primary.right;
@@ -3752,18 +3810,18 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             draw_text_line(memdc,
                            entry->primary_label && entry->primary_label[0] ? entry->primary_label : L"Run",
                            primary, app->font_small,
-                           is_category_ghosted ? app->colors.border : app->colors.text_prim,
+                           is_category_ghosted ? app->colors.interface_border : app->colors.primary_text,
                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             draw_text_line(memdc,
                            entry->secondary_label && entry->secondary_label[0] ? entry->secondary_label : L"More",
                            secondary, app->font_small,
-                           is_category_ghosted ? app->colors.border : app->colors.accent_hov,
+                           is_category_ghosted ? app->colors.interface_border : app->colors.hover_accent,
                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
             wchar_t dir_line[540];
             swprintf(dir_line, ARRAY_COUNT(dir_line), L"\x25B6 %ls", dir_text);
             draw_text_line(memdc, dir_line, (RECT){card_rect.left + CARD_PAD, dir_top, card_rect.right - CARD_PAD, dir_top + dir_h},
-                           app->font_small, is_category_ghosted ? app->colors.border : app->colors.text_muted,
+                           app->font_small, is_category_ghosted ? app->colors.interface_border : app->colors.muted_text,
                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         SelectClipRgn(memdc, NULL);
@@ -3772,7 +3830,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
     {
         RECT r = {MARGIN, app->form_h - app->footer_h + 10, app->btn_collapse_all.rect.left - 16, app->form_h - app->footer_h + 26};
         draw_text_line(memdc, L"Click a card to launch  \x00B7  ESC to close", r, app->font_small,
-                       app->colors.text_muted, DT_LEFT | DT_SINGLELINE);
+                       app->colors.muted_text, DT_LEFT | DT_SINGLELINE);
     }
 
     draw_footer_button(memdc, app, &app->btn_new_card);
@@ -3783,8 +3841,8 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
 
     if (app->max_scroll > 0) {
         RECT thumb_rect;
-        HBRUSH track_brush = CreateSolidBrush(app->colors.bg_card);
-        HBRUSH thumb_brush = CreateSolidBrush(app->scroll_dragging ? app->colors.accent_hov : app->colors.border);
+        HBRUSH track_brush = CreateSolidBrush(app->colors.card_background);
+        HBRUSH thumb_brush = CreateSolidBrush(app->scroll_dragging ? app->colors.hover_accent : app->colors.interface_border);
         FillRect(memdc, &app->scroll_track_rect, track_brush);
         if (get_scroll_thumb_rect(app, &thumb_rect)) {
             FillRect(memdc, &thumb_rect, thumb_brush);
@@ -3842,11 +3900,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         ghost_bmp = CreateCompatibleBitmap(memdc, preview_w, preview_h);
         old_ghost_bmp = SelectObject(ghost_dc, ghost_bmp);
         local_rect = (RECT){0, 0, preview_w, preview_h};
-        preview_bg = CreateSolidBrush(app->colors.bg_dark);
-        header_bg = CreateSolidBrush(app->colors.bg_card_hov);
-        tile_bg = CreateSolidBrush(app->colors.bg_card);
-        category_accent = CreateSolidBrush(drag_category->has_color ? drag_category->color : app->colors.accent);
-        preview_pen = CreatePen(PS_SOLID, 2, drag_category->has_color ? drag_category->color : app->colors.accent);
+        preview_bg = CreateSolidBrush(app->colors.application_background);
+        header_bg = CreateSolidBrush(app->colors.card_hover_background);
+        tile_bg = CreateSolidBrush(app->colors.card_background);
+        category_accent = CreateSolidBrush(drag_category->has_color ? drag_category->color : app->colors.primary_accent);
+        preview_pen = CreatePen(PS_SOLID, 2, drag_category->has_color ? drag_category->color : app->colors.primary_accent);
 
         FillRect(ghost_dc, &local_rect, preview_bg);
         FillRect(ghost_dc, &(RECT){0, 0, preview_w, header_h}, header_bg);
@@ -3860,7 +3918,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         swprintf(category_label, ARRAY_COUNT(category_label), L"%ls  \x00B7  %d card%ls",
                  drag_category->name, card_count, card_count == 1 ? L"" : L"s");
         draw_text_line(ghost_dc, category_label, (RECT){14, 0, preview_w - 12, header_h},
-                       app->font_category, app->colors.text_prim,
+                       app->font_category, app->colors.primary_text,
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         for (j = 0; j < app->entries.count && displayed < display_count; ++j) {
@@ -3884,7 +3942,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             FillRect(ghost_dc, &accent, category_accent);
             draw_text_line(ghost_dc, entry->title,
                            (RECT){tile.left + 10, tile.top, tile.right - 8, tile.bottom},
-                           app->font_small, app->colors.text_prim,
+                           app->font_small, app->colors.primary_text,
                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             displayed++;
         }
@@ -3894,7 +3952,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             swprintf(more_label, ARRAY_COUNT(more_label), L"+%d more", card_count - display_count);
             draw_text_line(ghost_dc, more_label,
                            (RECT){10, preview_h - 22, preview_w - 10, preview_h - 3},
-                           app->font_small, app->colors.text_muted,
+                           app->font_small, app->colors.muted_text,
                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
@@ -3924,7 +3982,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         HBITMAP ghost_bmp = CreateCompatibleBitmap(memdc, w, h);
         HGDIOBJ old_ghost_bmp = SelectObject(ghost_dc, ghost_bmp);
         RECT local_rect = {0, 0, w, h};
-        HPEN ghost_pen = CreatePen(PS_SOLID, 2, app->colors.accent);
+        HPEN ghost_pen = CreatePen(PS_SOLID, 2, app->colors.primary_accent);
         HGDIOBJ old_pen = SelectObject(ghost_dc, ghost_pen);
         HGDIOBJ old_brush = SelectObject(ghost_dc, GetStockObject(NULL_BRUSH));
         HICON ghost_icon = get_entry_icon(app, drag_entry);
@@ -3942,7 +4000,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             text_left = 10 + 20 + 8;
         }
         draw_text_line(ghost_dc, drag_entry->title, (RECT){text_left, 10, w - 10, 34},
-                       app->font_card_title, app->colors.text_prim, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+                       app->font_card_title, app->colors.primary_text, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         memset(&blend, 0, sizeof(blend));
         blend.BlendOp = AC_SRC_OVER;
         blend.SourceConstantAlpha = 200;
@@ -4189,13 +4247,13 @@ static void init_fonts_brushes(AppState *app) {
     app->font_mono = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  FIXED_PITCH, L"Consolas");
-    app->brush_bg_dark = CreateSolidBrush(app->colors.bg_dark);
-    app->brush_bg_card = CreateSolidBrush(app->colors.bg_card);
-    app->brush_bg_card_hov = CreateSolidBrush(app->colors.bg_card_hov);
-    app->brush_accent = CreateSolidBrush(app->colors.accent);
-    app->brush_admin_bg = CreateSolidBrush(app->colors.admin_bg);
-    app->brush_admin_border = CreateSolidBrush(app->colors.admin_border);
-    app->brush_border = CreateSolidBrush(app->colors.border);
+    app->brush_bg_dark = CreateSolidBrush(app->colors.application_background);
+    app->brush_bg_card = CreateSolidBrush(app->colors.card_background);
+    app->brush_bg_card_hov = CreateSolidBrush(app->colors.card_hover_background);
+    app->brush_accent = CreateSolidBrush(app->colors.primary_accent);
+    app->brush_admin_bg = CreateSolidBrush(app->colors.admin_badge_background);
+    app->brush_admin_border = CreateSolidBrush(app->colors.admin_badge_border);
+    app->brush_border = CreateSolidBrush(app->colors.interface_border);
 }
 
 static bool entry_list_append(EntryList *list, const Entry *entry) {
@@ -5343,7 +5401,7 @@ static void handle_dropped_files(AppState *app, HDROP hdrop) {
         show_error_box(L"LaunchBox Error", L"Failed to update categories.");
         return;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
@@ -5366,7 +5424,7 @@ static void move_entry_to_category(AppState *app, int entry_index, const wchar_t
         show_error_box(L"LaunchBox Error", L"Failed to update categories.");
         return;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
@@ -5414,7 +5472,7 @@ static void reorder_entry_within_category(AppState *app, int dragged_index, int 
     }
     free(order);
 
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
@@ -5491,7 +5549,7 @@ static void prompt_new_category(AppState *app) {
         free(name);
         return;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
@@ -5519,7 +5577,7 @@ static bool persist_category_change(AppState *app) {
         show_error_box(L"LaunchBox Error", L"Failed to update categories.");
         return false;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
@@ -5678,7 +5736,7 @@ static void edit_entry_at(AppState *app, int index) {
         free(previous_rss_url);
         return;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     if ((!previous_rss_url && app->entries.items[index].rss_url) ||
@@ -5731,7 +5789,7 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
         show_error_box(L"LaunchBox Error", L"Failed to update categories.");
         return;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     if (entry.rss_url && entry.rss_url[0]) {
@@ -5770,7 +5828,7 @@ static void delete_entry_at(AppState *app, int index) {
         show_error_box(L"LaunchBox Error", L"Failed to update categories.");
         return;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
@@ -5838,7 +5896,7 @@ static void duplicate_entry_at(AppState *app, int index) {
         show_error_box(L"LaunchBox Error", L"Failed to update categories.");
         return;
     }
-    if (!save_entries_to_file(app->config_path, &app->entries)) {
+    if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
@@ -6134,13 +6192,11 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
     }
     if (entry_is_live_card(entry)) {
         HINSTANCE result = (HINSTANCE)33;
-        if (_wcsicmp(entry->card_type, L"ping") == 0 ||
-            _wcsicmp(entry->card_type, L"optonav-health") == 0) {
+        if (_wcsicmp(entry->card_type, L"ping") == 0) {
             LiveCardState *state = find_live_card_state(app, entry->card_type, entry->command, true);
             if (state && !state->fetching) {
                 state->ready = false;
-                wcscpy_s(state->value, ARRAY_COUNT(state->value),
-                          _wcsicmp(entry->card_type, L"optonav-health") == 0 ? L"Checking OptoNav..." : L"Checking host...");
+                wcscpy_s(state->value, ARRAY_COUNT(state->value), L"Checking host...");
                 start_live_card_fetch(app, state);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
@@ -6294,7 +6350,7 @@ static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
     button_rect.left = max_i(rect.left, rect.right - CATEGORY_COMBO_BUTTON_W);
     FillRect(hdc, &button_rect, active ? app->brush_bg_card_hov : app->brush_bg_card);
     {
-        HPEN divider = CreatePen(PS_SOLID, 1, app->colors.border);
+        HPEN divider = CreatePen(PS_SOLID, 1, app->colors.interface_border);
         HGDIOBJ old_divider = SelectObject(hdc, divider);
         MoveToEx(hdc, button_rect.left, button_rect.top + 4, NULL);
         LineTo(hdc, button_rect.left, button_rect.bottom - 4);
@@ -6310,7 +6366,7 @@ static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
         text_rect.right = button_rect.left - 5;
         old_font = SelectObject(hdc, app->font_card_title);
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, selection == 0 ? app->colors.text_muted : app->colors.text_prim);
+        SetTextColor(hdc, selection == 0 ? app->colors.muted_text : app->colors.primary_text);
         DrawTextW(hdc, text_value, -1, &text_rect,
                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(hdc, old_font);
@@ -6325,8 +6381,8 @@ static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
     arrow[1].y = arrow_y - 2;
     arrow[2].x = arrow_x;
     arrow[2].y = arrow_y + 3;
-    arrow_brush = CreateSolidBrush(app->colors.text_muted);
-    arrow_pen = CreatePen(PS_SOLID, 1, app->colors.text_muted);
+    arrow_brush = CreateSolidBrush(app->colors.muted_text);
+    arrow_pen = CreatePen(PS_SOLID, 1, app->colors.muted_text);
     old_brush = SelectObject(hdc, arrow_brush);
     old_pen = SelectObject(hdc, arrow_pen);
     Polygon(hdc, arrow, ARRAY_COUNT(arrow));
@@ -6427,7 +6483,7 @@ static void paint_category_combo_item(HDC hdc, const RECT *rect, AppState *app,
                                       const wchar_t *text, UINT item_id, UINT state) {
     RECT text_rect = *rect;
     HBRUSH background = (state & ODS_SELECTED) ? app->brush_bg_card_hov : app->brush_bg_card;
-    COLORREF text_color = (item_id == 0) ? app->colors.text_muted : app->colors.text_prim;
+    COLORREF text_color = (item_id == 0) ? app->colors.muted_text : app->colors.primary_text;
     HGDIOBJ old_font;
 
     FillRect(hdc, rect, background);
@@ -6560,8 +6616,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_CTLCOLORLISTBOX:
         case WM_CTLCOLORSTATIC: {
             HDC control_dc = (HDC)wParam;
-            SetTextColor(control_dc, app->colors.text_prim);
-            SetBkColor(control_dc, app->colors.bg_card);
+            SetTextColor(control_dc, app->colors.primary_text);
+            SetBkColor(control_dc, app->colors.card_background);
             return (LRESULT)app->brush_bg_card;
         }
         case WM_ERASEBKGND:
@@ -7159,7 +7215,7 @@ static bool pick_color(HWND owner, COLORREF initial, COLORREF *out) {
 static void set_category_color(AppState *app, int category_index) {
     COLORREF chosen;
     if (category_index < 0 || category_index >= app->category_count) return;
-    if (!pick_color(app->hwnd, app->categories[category_index].has_color ? app->categories[category_index].color : app->colors.accent,
+    if (!pick_color(app->hwnd, app->categories[category_index].has_color ? app->categories[category_index].color : app->colors.primary_accent,
                     &chosen)) {
         return;
     }

@@ -51,9 +51,9 @@ static void prompt_create_fonts(PromptState *ps) {
 }
 
 static void prompt_create_brushes(PromptState *ps) {
-    ps->brush_bg_dark = CreateSolidBrush(ps->colors->bg_dark);
-    ps->brush_bg_card = CreateSolidBrush(ps->colors->bg_card);
-    ps->brush_bg_card_hov = CreateSolidBrush(ps->colors->bg_card_hov);
+    ps->brush_bg_dark = CreateSolidBrush(ps->colors->application_background);
+    ps->brush_bg_card = CreateSolidBrush(ps->colors->card_background);
+    ps->brush_bg_card_hov = CreateSolidBrush(ps->colors->card_hover_background);
 }
 
 static void prompt_destroy_gdi(PromptState *ps) {
@@ -84,7 +84,7 @@ static void prompt_create_controls(HWND hwnd, PromptState *ps) {
 static void prompt_draw_button(PromptState *ps, const DRAWITEMSTRUCT *dis, bool hovered) {
     wchar_t text[32];
     HBRUSH brush = hovered ? ps->brush_bg_card_hov : ps->brush_bg_card;
-    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? ps->colors->accent : ps->colors->border);
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? ps->colors->primary_accent : ps->colors->interface_border);
     HGDIOBJ old_brush = SelectObject(dis->hDC, brush);
     HGDIOBJ old_pen = SelectObject(dis->hDC, pen);
     RECT r = dis->rcItem;
@@ -96,7 +96,7 @@ static void prompt_draw_button(PromptState *ps, const DRAWITEMSTRUCT *dis, bool 
 
     GetWindowTextW(dis->hwndItem, text, (int)ARRAYSIZE(text));
     SetBkMode(dis->hDC, TRANSPARENT);
-    SetTextColor(dis->hDC, hovered ? ps->colors->text_prim : ps->colors->text_muted);
+    SetTextColor(dis->hDC, hovered ? ps->colors->primary_text : ps->colors->muted_text);
     SelectObject(dis->hDC, ps->font_button);
     DrawTextW(dis->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
@@ -166,7 +166,7 @@ static void prompt_paint(HWND hwnd, PromptState *ps) {
     label_rect.right = client.right - 16;
     label_rect.bottom = 30;
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, ps->colors->text_prim);
+    SetTextColor(hdc, ps->colors->primary_text);
     SelectObject(hdc, ps->font_label);
     DrawTextW(hdc, ps->label_text, -1, &label_rect, DT_LEFT | DT_SINGLELINE);
 
@@ -191,8 +191,8 @@ static LRESULT CALLBACK prompt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             prompt_paint(hwnd, ps);
             return 0;
         case WM_CTLCOLOREDIT:
-            SetTextColor((HDC)wParam, ps->colors->text_prim);
-            SetBkColor((HDC)wParam, ps->colors->bg_card);
+            SetTextColor((HDC)wParam, ps->colors->primary_text);
+            SetBkColor((HDC)wParam, ps->colors->card_background);
             return (LRESULT)ps->brush_bg_card;
         case WM_DRAWITEM:
             return prompt_handle_drawitem(ps, lParam);
@@ -342,9 +342,9 @@ static void message_create_fonts(MessageState *ms) {
 }
 
 static void message_create_brushes(MessageState *ms) {
-    ms->brush_bg_dark = CreateSolidBrush(ms->colors->bg_dark);
-    ms->brush_bg_card = CreateSolidBrush(ms->colors->bg_card);
-    ms->brush_bg_card_hov = CreateSolidBrush(ms->colors->bg_card_hov);
+    ms->brush_bg_dark = CreateSolidBrush(ms->colors->application_background);
+    ms->brush_bg_card = CreateSolidBrush(ms->colors->card_background);
+    ms->brush_bg_card_hov = CreateSolidBrush(ms->colors->card_hover_background);
 }
 
 static void message_destroy_gdi(MessageState *ms) {
@@ -387,7 +387,7 @@ static int message_button_index_from_id(int id) {
 static void message_draw_button(MessageState *ms, const DRAWITEMSTRUCT *dis, bool hovered) {
     wchar_t text[32];
     HBRUSH brush = hovered ? ms->brush_bg_card_hov : ms->brush_bg_card;
-    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? ms->colors->accent : ms->colors->border);
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? ms->colors->primary_accent : ms->colors->interface_border);
     HGDIOBJ old_brush = SelectObject(dis->hDC, brush);
     HGDIOBJ old_pen = SelectObject(dis->hDC, pen);
     RECT r = dis->rcItem;
@@ -399,7 +399,7 @@ static void message_draw_button(MessageState *ms, const DRAWITEMSTRUCT *dis, boo
 
     GetWindowTextW(dis->hwndItem, text, (int)ARRAYSIZE(text));
     SetBkMode(dis->hDC, TRANSPARENT);
-    SetTextColor(dis->hDC, hovered ? ms->colors->text_prim : ms->colors->text_muted);
+    SetTextColor(dis->hDC, hovered ? ms->colors->primary_text : ms->colors->muted_text);
     SelectObject(dis->hDC, ms->font_button);
     DrawTextW(dis->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
@@ -447,7 +447,7 @@ static void message_paint(HWND hwnd, MessageState *ms) {
     FillRect(hdc, &client, ms->brush_bg_dark);
 
     SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, ms->colors->text_prim);
+    SetTextColor(hdc, ms->colors->primary_text);
     SelectObject(hdc, ms->font_text);
     DrawTextW(hdc, ms->message, -1, &text_rect, DT_LEFT | DT_WORDBREAK);
 
@@ -641,9 +641,9 @@ static void menu_create_gdi(MenuState *ms) {
     ms->font_item = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                 DEFAULT_PITCH, L"Segoe UI");
-    ms->brush_bg_card = CreateSolidBrush(ms->colors->bg_card);
-    ms->brush_bg_card_hov = CreateSolidBrush(ms->colors->bg_card_hov);
-    ms->pen_border = CreatePen(PS_SOLID, 1, ms->colors->border);
+    ms->brush_bg_card = CreateSolidBrush(ms->colors->card_background);
+    ms->brush_bg_card_hov = CreateSolidBrush(ms->colors->card_hover_background);
+    ms->pen_border = CreatePen(PS_SOLID, 1, ms->colors->interface_border);
 }
 
 static void menu_destroy_gdi(MenuState *ms) {
@@ -698,7 +698,7 @@ static void menu_paint(HWND hwnd, MenuState *ms) {
         text_rect.left += MENU_PAD_X;
         text_rect.right -= MENU_PAD_X;
         SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, ms->colors->text_prim);
+        SetTextColor(hdc, ms->colors->primary_text);
         SelectObject(hdc, ms->font_item);
         DrawTextW(hdc, ms->items[i], -1, &text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
@@ -936,9 +936,9 @@ static void entry_form_create_fonts(EntryFormState *fs) {
 }
 
 static void entry_form_create_brushes(EntryFormState *fs) {
-    fs->brush_bg_dark = CreateSolidBrush(fs->colors->bg_dark);
-    fs->brush_bg_card = CreateSolidBrush(fs->colors->bg_card);
-    fs->brush_bg_card_hov = CreateSolidBrush(fs->colors->bg_card_hov);
+    fs->brush_bg_dark = CreateSolidBrush(fs->colors->application_background);
+    fs->brush_bg_card = CreateSolidBrush(fs->colors->card_background);
+    fs->brush_bg_card_hov = CreateSolidBrush(fs->colors->card_hover_background);
 }
 
 static void entry_form_destroy_gdi(EntryFormState *fs) {
@@ -1025,7 +1025,6 @@ static const CardTypeOption g_card_types[] = {
     { L"Wi-Fi Status", L"wifi" },
     { L"Storage Free", L"storage" },
     { L"Event Log Summary", L"events" },
-    { L"OptoNav Stack Health", L"optonav-health" },
     { L"Prompt Action", L"prompt" },
     { L"Split Action", L"split" },
     { L"Service Toggle", L"toggle-service" },
@@ -1078,7 +1077,7 @@ static void entry_form_update_type_help(EntryFormState *fs) {
         help = L"Enter a full HTTP(S) URL. The card checks it every 60 seconds; click opens it.";
     } else if (_wcsicmp(type, L"process") == 0) {
         command_label = L"Application:";
-        help = L"Enter an executable name or full path. Click or right-click to start/restart it.";
+        help = L"Shows running state, PID, and CPU/RAM history for an executable. Click or right-click to start/restart it.";
     } else if (_wcsicmp(type, L"status") == 0) {
         help = L"Displays combined CPU, RAM, and uptime. Command is opened when the card is clicked.";
     } else if (_wcsicmp(type, L"ping") == 0) {
@@ -1096,9 +1095,6 @@ static void entry_form_update_type_help(EntryFormState *fs) {
         help = L"Displays charge, power source, and estimated runtime. Click opens power settings.";
     } else if (_wcsicmp(type, L"wifi") == 0) {
         help = L"Displays the connected network, signal quality, and link rates. Click opens Wi-Fi settings.";
-    } else if (_wcsicmp(type, L"optonav-health") == 0) {
-        command_label = L"Health target:";
-        help = L"Checks OptoNav UI, Maria, Core Controller, elevation service, and port 6001. Click refreshes.";
     } else if (_wcsicmp(type, L"prompt") == 0) {
         help = L"Shows a native prompt, then replaces every {input} token in Command, Arguments, and embedded script lines.";
     } else if (_wcsicmp(type, L"split") == 0) {
@@ -1295,7 +1291,7 @@ static void entry_form_create_controls(HWND hwnd, EntryFormState *fs) {
 static void entry_form_draw_button(EntryFormState *fs, const DRAWITEMSTRUCT *dis, bool hovered) {
     wchar_t text[32];
     HBRUSH brush = hovered ? fs->brush_bg_card_hov : fs->brush_bg_card;
-    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? fs->colors->accent : fs->colors->border);
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? fs->colors->primary_accent : fs->colors->interface_border);
     HGDIOBJ old_brush = SelectObject(dis->hDC, brush);
     HGDIOBJ old_pen = SelectObject(dis->hDC, pen);
     RECT r = dis->rcItem;
@@ -1307,7 +1303,7 @@ static void entry_form_draw_button(EntryFormState *fs, const DRAWITEMSTRUCT *dis
 
     GetWindowTextW(dis->hwndItem, text, (int)ARRAYSIZE(text));
     SetBkMode(dis->hDC, TRANSPARENT);
-    SetTextColor(dis->hDC, hovered ? fs->colors->text_prim : fs->colors->text_muted);
+    SetTextColor(dis->hDC, hovered ? fs->colors->primary_text : fs->colors->muted_text);
     SelectObject(dis->hDC, fs->font_button);
     DrawTextW(dis->hDC, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
@@ -1317,7 +1313,7 @@ static void entry_form_draw_checkbox(EntryFormState *fs, const DRAWITEMSTRUCT *d
     RECT box = { dis->rcItem.left, dis->rcItem.top + (FORM_CHECK_H - FORM_CHECK_BOX) / 2,
                  dis->rcItem.left + FORM_CHECK_BOX, dis->rcItem.top + (FORM_CHECK_H - FORM_CHECK_BOX) / 2 + FORM_CHECK_BOX };
     RECT text_rect = dis->rcItem;
-    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? fs->colors->accent : fs->colors->border);
+    HPEN pen = CreatePen(PS_SOLID, 1, (dis->itemState & ODS_FOCUS) ? fs->colors->primary_accent : fs->colors->interface_border);
     HGDIOBJ old_brush;
     HGDIOBJ old_pen;
 
@@ -1333,7 +1329,7 @@ static void entry_form_draw_checkbox(EntryFormState *fs, const DRAWITEMSTRUCT *d
 
     if (checked) {
         RECT mark = { box.left + 3, box.top + 3, box.right - 3, box.bottom - 3 };
-        HBRUSH mark_brush = CreateSolidBrush(fs->colors->accent);
+        HBRUSH mark_brush = CreateSolidBrush(fs->colors->primary_accent);
         FillRect(dis->hDC, &mark, mark_brush);
         DeleteObject(mark_brush);
     }
@@ -1341,7 +1337,7 @@ static void entry_form_draw_checkbox(EntryFormState *fs, const DRAWITEMSTRUCT *d
     GetWindowTextW(dis->hwndItem, text, (int)ARRAYSIZE(text));
     text_rect.left = box.right + 8;
     SetBkMode(dis->hDC, TRANSPARENT);
-    SetTextColor(dis->hDC, fs->colors->text_prim);
+    SetTextColor(dis->hDC, fs->colors->primary_text);
     SelectObject(dis->hDC, fs->font_label);
     DrawTextW(dis->hDC, text, -1, &text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
@@ -1528,13 +1524,13 @@ static LRESULT CALLBACK entry_form_wndproc(HWND hwnd, UINT msg, WPARAM wParam, L
             entry_form_paint(hwnd, fs);
             return 0;
         case WM_CTLCOLORSTATIC:
-            SetTextColor((HDC)wParam, fs->colors->text_prim);
+            SetTextColor((HDC)wParam, fs->colors->primary_text);
             SetBkMode((HDC)wParam, TRANSPARENT);
             return (LRESULT)fs->brush_bg_dark;
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX:
-            SetTextColor((HDC)wParam, fs->colors->text_prim);
-            SetBkColor((HDC)wParam, fs->colors->bg_card);
+            SetTextColor((HDC)wParam, fs->colors->primary_text);
+            SetBkColor((HDC)wParam, fs->colors->card_background);
             return (LRESULT)fs->brush_bg_card;
         case WM_DRAWITEM:
             return entry_form_handle_drawitem(fs, lParam);

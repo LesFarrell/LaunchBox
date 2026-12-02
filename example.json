@@ -1,4 +1,19 @@
-[
+{
+  "colors": {
+    "applicationBackground": "#1A1D23",
+    "cardBackground": "#252830",
+    "cardHoverBackground": "#2E323C",
+    "primaryAccent": "#3B82F6",
+    "hoverAccent": "#60A5FA",
+    "adminBadgeBackground": "#4A1F24",
+    "adminBadgeText": "#B99A55",
+    "adminBadgeBorder": "#632C32",
+    "primaryText": "#E5E7EB",
+    "mutedText": "#6B7280",
+    "monospaceText": "#86EFAC",
+    "interfaceBorder": "#37404E"
+  },
+  "cards": [
   {
     "title": "Flush ARP Cache",
     "description": "Clear the ARP cache for all network interfaces",
@@ -2515,4 +2530,5 @@
     "requiresAdmin": false,
     "confirmBeforeLaunch": false
   }
-]
+  ]
+}

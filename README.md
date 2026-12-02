@@ -316,39 +316,6 @@ Select **Application Toggle** and put the executable name or full path in **Comm
 
 Toggle status refreshes automatically while LaunchBox is open.
 
-## OptoNav stack health
-
-Choose **OptoNav Stack Health** in the card type list or set `cardType` to `optonav-health`.
-
-The built-in health check reports:
-
-- `optonav-ui.exe`
-- `MariaServiceHoster.exe`
-- `CoreController.exe`
-- `elevation_server.exe`
-- TCP port `6001`
-
-All four processes and port 6001 must be available for the card to report **Healthy**. Click the card to refresh immediately; otherwise it refreshes automatically.
-
-```json
-{
-  "title": "OptoNav Stack Health",
-  "description": "Live health for the local OptoNav stack",
-  "category": "OptoNav",
-  "sortOrder": 10,
-  "cardType": "optonav-health",
-  "command": "OptoNav",
-  "arguments": "",
-  "script": [],
-  "scriptFile": "",
-  "workingDirectory": "",
-  "runHidden": true,
-  "keepOpen": false,
-  "requiresAdmin": false,
-  "confirmBeforeLaunch": false
-}
-```
-
 ## Other built-in card types
 
 | Editor name | `cardType` | Command field meaning |
@@ -373,7 +340,7 @@ Monitor and status cards refresh automatically. Clicking one either refreshes it
 
 ## More ready-to-copy examples
 
-The following are minimal card objects. Insert them inside the top-level array in `launchbox.json`, separating adjacent objects with commas. LaunchBox supplies defaults for omitted optional fields and writes the complete schema the next time the card is edited.
+The following are minimal card objects. Insert them inside the top-level `cards` array in `launchbox.json`, separating adjacent objects with commas. LaunchBox supplies defaults for omitted optional fields and writes the complete schema the next time the card is edited.
 
 ### CPU monitor
 
@@ -420,7 +387,7 @@ The card reports response time and HTTP status. Click it to open the website.
 }
 ```
 
-The card displays process count, CPU, and memory usage. Click to start or restart it; right-click for explicit process controls.
+The card displays running or stopped state, the process PID, and rolling CPU and memory usage graphs. If several processes share the executable name, CPU and memory are combined and the first PID is followed by the number of additional matches. Click to start or restart it; right-click for explicit process controls.
 
 ### Ping monitor
 
@@ -507,12 +474,41 @@ Place `collect-diagnostics.ps1` in the `scripts` folder beside the active config
 
 ## Configuration and portability
 
-- `launchbox.json` contains card definitions.
-- `launchbox_window.ini` stores window size, category order, collapse state, colours, category font size, and the global sound mute preference.
+- `launchbox.json` contains the application colour palette and card definitions.
+- `launchbox_window.ini` stores window size, category order, collapse state, per-category colours, category font size, and the global sound mute preference.
 - The `scripts` directory belongs beside the active configuration file, not necessarily beside the executable.
 - Relative working directories are resolved from the active configuration file's folder.
 - File-based script references are relative, allowing the configuration and scripts folder to be moved together.
 - Editing, dragging, duplicating, or deleting cards can rewrite the JSON file. Keep it under version control or retain a backup.
+
+The current configuration shape is:
+
+```json
+{
+  "colors": {
+    "applicationBackground": "#1A1D23",
+    "cardBackground": "#252830",
+    "cardHoverBackground": "#2E323C",
+    "primaryAccent": "#3B82F6",
+    "hoverAccent": "#60A5FA",
+    "adminBadgeBackground": "#4A1F24",
+    "adminBadgeText": "#B99A55",
+    "adminBadgeBorder": "#632C32",
+    "primaryText": "#E5E7EB",
+    "mutedText": "#6B7280",
+    "monospaceText": "#86EFAC",
+    "interfaceBorder": "#37404E"
+  },
+  "cards": [
+    {
+      "title": "Example",
+      "command": "notepad.exe"
+    }
+  ]
+}
+```
+
+Colours use six-digit `#RRGGBB` values, and each property names the interface element it affects. Existing files whose root is the legacy card array remain supported. The initial shorter colour property names are also accepted as migration aliases. On load, LaunchBox uses built-in defaults for any missing colours and rewrites the file with the complete descriptive `colors` section so those values are explicit on subsequent runs.
 
 ## Safety notes
 
