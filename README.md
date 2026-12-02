@@ -1,6 +1,6 @@
 # LaunchBox
 
-LaunchBox is a native Windows command launcher and lightweight operations dashboard. Cards can launch programs, run PowerShell, display live system information, prompt for input, expose two actions, or toggle a process or Windows service.
+LaunchBox is a native Windows command launcher and lightweight operations dashboard. Cards can launch programs, run PowerShell, display live system information, prompt for input, expose two actions, or toggle a process.
 
 ## Getting started
 
@@ -267,29 +267,6 @@ Both actions share the card's working directory, elevation, hidden-window, and c
 ## Toggle cards
 
 Toggle cards display a live **On** or **Off** state and reverse that state when clicked. State-changing toggle cards should normally enable **Confirm Before Launch**.
-
-### Windows service toggle
-
-Select **Service Toggle** and place the Windows service name in **Command**. Administrative services should enable **Requires Admin**.
-
-```json
-{
-  "title": "Print Spooler Toggle",
-  "description": "Start or stop the Windows Print Spooler",
-  "category": "Maintenance",
-  "sortOrder": 10,
-  "cardType": "toggle-service",
-  "command": "Spooler",
-  "arguments": "",
-  "script": [],
-  "scriptFile": "",
-  "workingDirectory": "",
-  "runHidden": true,
-  "keepOpen": false,
-  "requiresAdmin": true,
-  "confirmBeforeLaunch": true
-}
-```
 
 ### Application toggle
 

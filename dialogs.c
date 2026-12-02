@@ -1027,7 +1027,6 @@ static const CardTypeOption g_card_types[] = {
     { L"Event Log Summary", L"events" },
     { L"Prompt Action", L"prompt" },
     { L"Split Action", L"split" },
-    { L"Service Toggle", L"toggle-service" },
     { L"Application Toggle", L"toggle-process" },
     { L"Sound Only", L"sound" },
 };
@@ -1099,9 +1098,6 @@ static void entry_form_update_type_help(EntryFormState *fs) {
         help = L"Shows a native prompt, then replaces every {input} token in Command, Arguments, and embedded script lines.";
     } else if (_wcsicmp(type, L"split") == 0) {
         help = L"Adds two action buttons. Primary uses Command/Arguments; secondary uses the fields below.";
-    } else if (_wcsicmp(type, L"toggle-service") == 0) {
-        command_label = L"Service name:";
-        help = L"Shows a Windows service state and starts or stops it when clicked. Admin cards elevate through sc.exe.";
     } else if (_wcsicmp(type, L"toggle-process") == 0) {
         command_label = L"Application:";
         help = L"Shows an application state. Click starts it when stopped or stops it when running.";

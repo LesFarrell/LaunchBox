@@ -1671,41 +1671,12 @@ static bool entry_is_split(const Entry *entry) {
     return entry && entry->card_type && _wcsicmp(entry->card_type, L"split") == 0;
 }
 
-static bool entry_is_toggle_service(const Entry *entry) {
-    return entry && entry->card_type && _wcsicmp(entry->card_type, L"toggle-service") == 0;
-}
-
 static bool entry_is_toggle_process(const Entry *entry) {
     return entry && entry->card_type && _wcsicmp(entry->card_type, L"toggle-process") == 0;
 }
 
 static bool entry_is_sound(const Entry *entry) {
     return entry && entry->card_type && _wcsicmp(entry->card_type, L"sound") == 0;
-}
-
-static bool query_service_running(const wchar_t *service_name, bool *known) {
-    SC_HANDLE manager;
-    SC_HANDLE service;
-    SERVICE_STATUS_PROCESS status;
-    DWORD needed = 0;
-    bool running = false;
-    if (known) *known = false;
-    if (!service_name || !service_name[0]) return false;
-    manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!manager) return false;
-    service = OpenServiceW(manager, service_name, SERVICE_QUERY_STATUS);
-    if (service) {
-        memset(&status, 0, sizeof(status));
-        if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (LPBYTE)&status,
-                                 sizeof(status), &needed)) {
-            if (known) *known = true;
-            running = status.dwCurrentState == SERVICE_RUNNING ||
-                      status.dwCurrentState == SERVICE_START_PENDING;
-        }
-        CloseServiceHandle(service);
-    }
-    CloseServiceHandle(manager);
-    return running;
 }
 
 static const wchar_t *monitor_launch_target(const Entry *entry) {
@@ -1736,7 +1707,7 @@ static bool app_has_monitor_cards(const AppState *app) {
     int i;
     for (i = 0; i < app->entries.count; ++i) {
         if (entry_is_monitor(&app->entries.items[i]) || entry_is_process(&app->entries.items[i]) ||
-            entry_is_live_card(&app->entries.items[i]) || entry_is_toggle_service(&app->entries.items[i]) ||
+            entry_is_live_card(&app->entries.items[i]) ||
             entry_is_toggle_process(&app->entries.items[i])) return true;
     }
     return false;
@@ -1748,7 +1719,7 @@ static void invalidate_visible_monitor_cards(AppState *app) {
         int category_index;
         RECT rect;
         if (!entry_is_monitor(&app->entries.items[i]) && !entry_is_process(&app->entries.items[i]) &&
-            !entry_is_live_card(&app->entries.items[i]) && !entry_is_toggle_service(&app->entries.items[i]) &&
+            !entry_is_live_card(&app->entries.items[i]) &&
             !entry_is_toggle_process(&app->entries.items[i])) continue;
         category_index = app->cards[i].category_index;
         if (category_index >= 0 && app->categories[category_index].collapsed) continue;
@@ -3314,17 +3285,11 @@ static void draw_toggle_card_content(HDC hdc, AppState *app, const Entry *entry,
                         card_rect.right - CARD_PAD, value_rect.bottom + 24};
     RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 18,
                         card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
-    if (entry_is_toggle_service(entry)) {
-        enabled = query_service_running(entry->command, &known);
-        swprintf_s(detail, ARRAY_COUNT(detail), L"Windows service: %ls",
-                   entry->command && entry->command[0] ? entry->command : L"(not configured)");
-    } else {
-        ProcessState *state = find_process_state(app, entry->command, false);
-        enabled = state && state->running;
-        known = entry->command && entry->command[0];
-        swprintf_s(detail, ARRAY_COUNT(detail), L"Application: %ls",
-                   entry->command && entry->command[0] ? entry->command : L"(not configured)");
-    }
+    ProcessState *state = find_process_state(app, entry->command, false);
+    enabled = state && state->running;
+    known = entry->command && entry->command[0];
+    swprintf_s(detail, ARRAY_COUNT(detail), L"Application: %ls",
+               entry->command && entry->command[0] ? entry->command : L"(not configured)");
     value = !known ? L"Unavailable" : (enabled ? L"On" : L"Off");
     footer = !known ? L"Check the configured target" : (enabled ? L"\x25B6 Click to turn off" : L"\x25B6 Click to turn on");
     value_color = !known ? app->colors.muted_text : (enabled ? RGB(0x4A, 0xDE, 0x80) : RGB(0xF8, 0x71, 0x71));
@@ -3602,7 +3567,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         bool is_monitor = entry_is_monitor(entry);
         bool is_live_status = entry_is_website(entry) || entry_is_process(entry);
         bool is_live_card = entry_is_live_card(entry);
-        bool is_toggle = entry_is_toggle_service(entry) || entry_is_toggle_process(entry);
+        bool is_toggle = entry_is_toggle_process(entry);
         RssState *rss = is_rss ? find_rss_state(app, entry->rss_url) : NULL;
         int entry_category_index = card->category_index;
         HICON icon = get_entry_icon(app, entry);
@@ -6116,28 +6081,6 @@ static void launch_split_secondary(Entry *entry) {
     launch_entry_async(&action);
 }
 
-static void toggle_service_card(Entry *entry) {
-    bool known = false;
-    bool running = query_service_running(entry->command, &known);
-    wchar_t args[640];
-    Entry action;
-    if (!known) {
-        show_error_box(L"LaunchBox", L"The configured Windows service could not be found.");
-        return;
-    }
-    swprintf_s(args, ARRAY_COUNT(args), L"%ls \"%ls\"", running ? L"stop" : L"start", entry->command);
-    action = *entry;
-    action.command = L"sc.exe";
-    action.arguments = args;
-    action.script_lines = NULL;
-    action.script_count = 0;
-    action.script_file = L"";
-    action.rss_url = L"";
-    action.card_type = L"";
-    action.run_hidden = true;
-    launch_entry_async(&action);
-}
-
 static void toggle_process_card(AppState *app, Entry *entry) {
     ProcessState *state = find_process_state(app, entry->command, true);
     sample_process_state(app, state);
@@ -6159,25 +6102,15 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
     entry = &app->entries.items[index];
     play_card_sound(entry->sound);
     if (entry_is_sound(entry)) return;
-    if (entry_is_toggle_service(entry) || entry_is_toggle_process(entry)) {
-        ProcessState *process_state = NULL;
-        bool known = true;
-        bool on;
-        if (entry_is_toggle_service(entry)) {
-            on = query_service_running(entry->command, &known);
-        } else {
-            process_state = find_process_state(app, entry->command, false);
-            on = process_state && process_state->running;
-        }
+    if (entry_is_toggle_process(entry)) {
+        ProcessState *process_state = find_process_state(app, entry->command, false);
+        bool on = process_state && process_state->running;
         if (entry->confirm_before_launch) {
             wchar_t message[320];
             swprintf_s(message, ARRAY_COUNT(message), L"Turn %ls \"%ls\"?", on ? L"off" : L"on", entry->title);
             if (!show_confirm_dialog(hwnd, &app->colors, L"Confirm Toggle", message)) return;
         }
-        if (known) {
-            if (entry_is_toggle_service(entry)) toggle_service_card(entry);
-            else toggle_process_card(app, entry);
-        }
+        toggle_process_card(app, entry);
         InvalidateRect(hwnd, NULL, FALSE);
         return;
     }
