@@ -23,6 +23,27 @@ rc.exe /nologo /fo launchbox_res.res launchbox.rc
 if errorlevel 1 exit /b %errorlevel%
 
 if /i "%~1"=="test" (
+    cl.exe /nologo /W4 /WX /MT /utf-8 entry_tests.c entry.c /Fe:entry_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\entry_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q entry_tests.exe entry_tests.obj entry.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 entry_kind_tests.c entry_kind.c /Fe:entry_kind_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\entry_kind_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q entry_kind_tests.exe entry_kind_tests.obj entry_kind.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 script_io_tests.c script_io.c /Fe:script_io_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\script_io_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q script_io_tests.exe script_io_tests.obj script_io.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
     cl.exe /nologo /W4 /WX /MT /utf-8 feed_parser_tests.c feed_parser.c /Fe:feed_parser_tests.exe
     if errorlevel 1 exit /b !errorlevel!
     .\feed_parser_tests.exe
@@ -30,17 +51,17 @@ if /i "%~1"=="test" (
     del /q feed_parser_tests.exe feed_parser_tests.obj feed_parser.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 
-    cl.exe /nologo /W4 /WX /MT /utf-8 json_tests.c json.c /Fe:json_tests.exe
+    cl.exe /nologo /W4 /WX /MT /utf-8 json_tests.c json.c entry.c /Fe:json_tests.exe
     if errorlevel 1 exit /b !errorlevel!
     .\json_tests.exe
     set "TEST_ERROR=!errorlevel!"
-    del /q json_tests.exe json_tests.obj json.obj >nul 2>&1
+    del /q json_tests.exe json_tests.obj json.obj entry.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 )
 
-cl.exe /nologo /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
+cl.exe /nologo /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entry.c entry_kind.c palette.c script_io.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
 set "BUILD_ERROR=!errorlevel!"
-del /q launchbox.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
+del /q launchbox.obj entry.obj entry_kind.obj palette.obj script_io.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
 if not "!BUILD_ERROR!"=="0" exit /b !BUILD_ERROR!
 
 echo Built launchbox.exe

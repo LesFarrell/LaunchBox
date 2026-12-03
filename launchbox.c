@@ -24,6 +24,8 @@
 #include "palette.h"
 #include "dialogs.h"
 #include "feed_parser.h"
+#include "script_io.h"
+#include "entry_kind.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -397,7 +399,6 @@ static bool text_fits_rect(HDC hdc, const wchar_t *text, RECT rect, HFONT font, 
 static void trim_text_to_rect(HDC hdc, const wchar_t *src, wchar_t *dst, size_t dst_count, RECT rect, HFONT font, UINT format);
 static void handle_dropped_files(AppState *app, HDROP hdrop);
 static bool resolve_script_file_path(const AppState *app, const wchar_t *script_file, wchar_t *out, size_t out_count);
-static bool read_script_file_lines(const wchar_t *path, wchar_t ***out_lines, int *out_count);
 static void move_entry_to_category(AppState *app, int entry_index, const wchar_t *category_name);
 static void reorder_entry_within_category(AppState *app, int dragged_index, int target_index, bool insert_after);
 static int find_nearest_card_in_category(const AppState *app, const wchar_t *category_name, int exclude_index,
@@ -1175,19 +1176,11 @@ static void free_process_states(AppState *app) {
     app->process_capacity = 0;
 }
 
-static bool is_live_card_type(const wchar_t *type) {
-    return type && (_wcsicmp(type, L"ping") == 0 ||
-                    _wcsicmp(type, L"battery") == 0 ||
-                    _wcsicmp(type, L"wifi") == 0 ||
-                    _wcsicmp(type, L"storage") == 0 ||
-                    _wcsicmp(type, L"events") == 0);
-}
-
 static LiveCardState *find_live_card_state(AppState *app, const wchar_t *type,
                                            const wchar_t *target, bool create) {
     int i;
     LiveCardState *state;
-    if (!app || !is_live_card_type(type)) return NULL;
+    if (!app || !card_type_is_live(type)) return NULL;
     if (!target) target = L"";
     for (i = 0; i < app->live_card_count; ++i) {
         state = &app->live_cards[i];
@@ -1498,7 +1491,7 @@ static void sample_live_card_states(AppState *app) {
     prune_live_card_states(app);
     for (i = 0; i < app->entries.count; ++i) {
         const Entry *entry = &app->entries.items[i];
-        if (is_live_card_type(entry->card_type)) {
+        if (card_type_is_live(entry->card_type)) {
             find_live_card_state(app, entry->card_type, entry->command, true);
         }
     }
@@ -1558,25 +1551,6 @@ static int collect_category_entry_indices(AppState *app, const wchar_t *category
     g_sort_app_ctx = app;
     qsort(out_indices, (size_t)count, sizeof(int), compare_entry_index_by_order);
     return count;
-}
-
-static COLORREF rgb_hex(unsigned r, unsigned g, unsigned b) {
-    return RGB(r, g, b);
-}
-
-static void init_palette(Palette *c) {
-    c->application_background = rgb_hex(0x1A, 0x1D, 0x23);
-    c->card_background = rgb_hex(0x25, 0x28, 0x30);
-    c->card_hover_background = rgb_hex(0x2E, 0x32, 0x3C);
-    c->primary_accent = rgb_hex(0x3B, 0x82, 0xF6);
-    c->hover_accent = rgb_hex(0x60, 0xA5, 0xFA);
-    c->admin_badge_background = rgb_hex(0x4A, 0x1F, 0x24);
-    c->admin_badge_text = rgb_hex(0xB9, 0x9A, 0x55);
-    c->admin_badge_border = rgb_hex(0x63, 0x2C, 0x32);
-    c->primary_text = rgb_hex(0xE5, 0xE7, 0xEB);
-    c->muted_text = rgb_hex(0x6B, 0x72, 0x80);
-    c->monospace_text = rgb_hex(0x86, 0xEF, 0xAC);
-    c->interface_border = rgb_hex(0x37, 0x40, 0x4E);
 }
 
 static int clamp_i(int value, int min_value, int max_value) {
@@ -1639,44 +1613,6 @@ static int measure_text_height(HDC hdc, const wchar_t *text, HFONT font, int wid
 
 static int measure_line_height(HDC hdc, HFONT font) {
     return measure_text_height(hdc, L"Ag", font, 512, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-}
-
-static bool entry_is_monitor(const Entry *entry) {
-    if (!entry || !entry->card_type || !entry->card_type[0]) return false;
-    return _wcsicmp(entry->card_type, L"cpu") == 0 ||
-           _wcsicmp(entry->card_type, L"memory") == 0 ||
-           _wcsicmp(entry->card_type, L"disk") == 0 ||
-           _wcsicmp(entry->card_type, L"network") == 0 ||
-           _wcsicmp(entry->card_type, L"gpu") == 0 ||
-           _wcsicmp(entry->card_type, L"status") == 0;
-}
-
-static bool entry_is_website(const Entry *entry) {
-    return entry && entry->card_type && _wcsicmp(entry->card_type, L"website") == 0;
-}
-
-static bool entry_is_process(const Entry *entry) {
-    return entry && entry->card_type && _wcsicmp(entry->card_type, L"process") == 0;
-}
-
-static bool entry_is_live_card(const Entry *entry) {
-    return entry && is_live_card_type(entry->card_type);
-}
-
-static bool entry_is_prompt(const Entry *entry) {
-    return entry && entry->card_type && _wcsicmp(entry->card_type, L"prompt") == 0;
-}
-
-static bool entry_is_split(const Entry *entry) {
-    return entry && entry->card_type && _wcsicmp(entry->card_type, L"split") == 0;
-}
-
-static bool entry_is_toggle_process(const Entry *entry) {
-    return entry && entry->card_type && _wcsicmp(entry->card_type, L"toggle-process") == 0;
-}
-
-static bool entry_is_sound(const Entry *entry) {
-    return entry && entry->card_type && _wcsicmp(entry->card_type, L"sound") == 0;
 }
 
 static const wchar_t *monitor_launch_target(const Entry *entry) {
@@ -2115,8 +2051,10 @@ static void recalc_layout(AppState *app, int client_w, int client_h) {
         app->card_w = clamp_i(app->card_w, CARD_W_MIN, CARD_W_MAX);
 
         if (app->entries.count > 0) {
-            app->cards = (CardVisual *)realloc(app->cards, (size_t)app->entries.count * sizeof(CardVisual));
-            if (!app->cards) break;
+            CardVisual *resized_cards = (CardVisual *)realloc(
+                app->cards, (size_t)app->entries.count * sizeof(CardVisual));
+            if (!resized_cards) break;
+            app->cards = resized_cards;
             for (i = 0; i < app->entries.count; ++i) {
                 CardVisual *card = &app->cards[i];
                 card->entry_index = i;
@@ -2536,7 +2474,6 @@ static wchar_t *load_entry_script_text(const Entry *entry) {
     wchar_t **loaded_lines = NULL;
     int loaded_count = 0;
     wchar_t *text;
-    int i;
     if (entry->script_count > 0) {
         return join_script_lines(entry->script_lines, entry->script_count);
     }
@@ -2546,8 +2483,7 @@ static wchar_t *load_entry_script_text(const Entry *entry) {
                                       full_path, ARRAY_COUNT(full_path)) ||
             !read_script_file_lines(full_path, &loaded_lines, &loaded_count)) return NULL;
         text = join_script_lines(loaded_lines, loaded_count);
-        for (i = 0; i < loaded_count; ++i) free(loaded_lines[i]);
-        free(loaded_lines);
+        free_script_lines(loaded_lines, loaded_count);
         return text;
     }
     return NULL;
@@ -2859,52 +2795,12 @@ cleanup:
     return 0;
 }
 
-static bool duplicate_entry_text(wchar_t **destination, const wchar_t *source) {
-    *destination = wcsdup_local(source ? source : L"");
-    return *destination != NULL;
-}
-
 static Entry *copy_entry_for_launch(const Entry *entry) {
     Entry *copy = (Entry *)calloc(1, sizeof(*copy));
-    int i;
     if (!copy) return NULL;
-    if (!duplicate_entry_text(&copy->category, entry->category) ||
-        !duplicate_entry_text(&copy->title, entry->title) ||
-        !duplicate_entry_text(&copy->description, entry->description) ||
-        !duplicate_entry_text(&copy->command, entry->command) ||
-        !duplicate_entry_text(&copy->arguments, entry->arguments) ||
-        !duplicate_entry_text(&copy->working_directory, entry->working_directory) ||
-        !duplicate_entry_text(&copy->script_file, entry->script_file) ||
-        !duplicate_entry_text(&copy->rss_url, entry->rss_url) ||
-        !duplicate_entry_text(&copy->card_type, entry->card_type) ||
-        !duplicate_entry_text(&copy->prompt_label, entry->prompt_label) ||
-        !duplicate_entry_text(&copy->prompt_default, entry->prompt_default) ||
-        !duplicate_entry_text(&copy->primary_label, entry->primary_label) ||
-        !duplicate_entry_text(&copy->secondary_label, entry->secondary_label) ||
-        !duplicate_entry_text(&copy->secondary_command, entry->secondary_command) ||
-        !duplicate_entry_text(&copy->secondary_arguments, entry->secondary_arguments) ||
-        !duplicate_entry_text(&copy->sound, entry->sound) ||
-        !duplicate_entry_text(&copy->success_sound, entry->success_sound) ||
-        !duplicate_entry_text(&copy->failure_sound, entry->failure_sound)) {
-        free_launch_copy(copy);
+    if (!entry_clone(copy, entry)) {
+        free(copy);
         return NULL;
-    }
-    copy->run_hidden = entry->run_hidden;
-    copy->keep_open = entry->keep_open;
-    copy->elevated = entry->elevated;
-    if (entry->script_count > 0) {
-        copy->script_lines = (wchar_t **)calloc((size_t)entry->script_count, sizeof(wchar_t *));
-        if (!copy->script_lines) {
-            free_launch_copy(copy);
-            return NULL;
-        }
-        for (i = 0; i < entry->script_count; ++i) {
-            if (!duplicate_entry_text(&copy->script_lines[i], entry->script_lines[i])) {
-                free_launch_copy(copy);
-                return NULL;
-            }
-            copy->script_count++;
-        }
     }
     return copy;
 }
@@ -3153,10 +3049,10 @@ static void draw_monitor_graph(HDC hdc, const AppState *app, RECT rect,
     SelectObject(hdc, old_pen);
     DeleteObject(grid_pen);
     draw_monitor_series(hdc, rect, first, count, maximum,
-                        ghosted ? app->colors.interface_border : app->colors.hover_accent);
+                        ghosted ? app->colors.interface_border : app->colors.graph_primary_line);
     if (second) {
         draw_monitor_series(hdc, rect, second, count, maximum,
-                            ghosted ? app->colors.muted_text : app->colors.monospace_text);
+                            ghosted ? app->colors.muted_text : app->colors.graph_secondary_line);
     }
 }
 
@@ -3255,7 +3151,7 @@ static void draw_live_card_content(HDC hdc, AppState *app, const Entry *entry,
                         card_rect.right - CARD_PAD, value_rect.bottom + 28};
     RECT footer_rect = {card_rect.left + CARD_PAD, card_rect.bottom - CARD_PAD - 14,
                         card_rect.right - CARD_PAD, card_rect.bottom - CARD_PAD + 2};
-    if (state && state->ready) value_color = state->ok ? RGB(0x4A, 0xDE, 0x80) : RGB(0xF8, 0x71, 0x71);
+    if (state && state->ready) value_color = state->ok ? app->colors.success_text : app->colors.failure_text;
     if (_wcsicmp(entry->card_type, L"battery") == 0) footer = L"\x25B6 Click to open battery settings";
     else if (_wcsicmp(entry->card_type, L"wifi") == 0) footer = L"\x25B6 Click to open Wi-Fi settings";
     else if (_wcsicmp(entry->card_type, L"storage") == 0) footer = L"\x25B6 Click to open this location";
@@ -3292,7 +3188,8 @@ static void draw_toggle_card_content(HDC hdc, AppState *app, const Entry *entry,
                entry->command && entry->command[0] ? entry->command : L"(not configured)");
     value = !known ? L"Unavailable" : (enabled ? L"On" : L"Off");
     footer = !known ? L"Check the configured target" : (enabled ? L"\x25B6 Click to turn off" : L"\x25B6 Click to turn on");
-    value_color = !known ? app->colors.muted_text : (enabled ? RGB(0x4A, 0xDE, 0x80) : RGB(0xF8, 0x71, 0x71));
+    value_color = !known ? app->colors.muted_text :
+                  (enabled ? app->colors.success_text : app->colors.failure_text);
     draw_text_line(hdc, value, value_rect, app->font_card_title,
                    ghosted ? app->colors.muted_text : value_color,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -3332,12 +3229,12 @@ static void draw_process_content(HDC hdc, AppState *app, const Entry *entry,
         swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"CPU %.1f%%  \x00B7  RAM %.1f MB",
                    process->cpu_percent, memory_mb);
         footer_text = L"\x25B6 Click to restart  \x00B7  right-click for controls";
-        value_color = RGB(0x4A, 0xDE, 0x80);
+        value_color = app->colors.success_text;
     } else {
         wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Stopped  \x00B7  PID --");
         wcscpy_s(detail_text, ARRAY_COUNT(detail_text), L"CPU 0.0%  \x00B7  RAM 0.0 MB");
         footer_text = L"\x25B6 Click to start  \x00B7  right-click for controls";
-        value_color = RGB(0xF8, 0x71, 0x71);
+        value_color = app->colors.failure_text;
     }
 
     draw_text_line(hdc, value_text, value_rect, app->font_card_title,
@@ -3353,7 +3250,7 @@ static void draw_process_content(HDC hdc, AppState *app, const Entry *entry,
                            process->history_count, 100.0, ghosted);
         draw_monitor_series(hdc, graph_rect, process->memory_history,
                             process->history_count, memory_max,
-                            ghosted ? app->colors.muted_text : app->colors.monospace_text);
+                            ghosted ? app->colors.muted_text : app->colors.graph_secondary_line);
     } else {
         draw_monitor_graph(hdc, app, graph_rect, NULL, NULL, 0, 100.0, ghosted);
     }
@@ -3399,7 +3296,7 @@ static void draw_live_status_content(HDC hdc, AppState *app, const Entry *entry,
                        website->response_ms);
             swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"HTTP %lu  \x00B7  %ls",
                        (unsigned long)website->status_code, entry->command ? entry->command : L"");
-            value_color = RGB(0x4A, 0xDE, 0x80);
+            value_color = app->colors.success_text;
         } else {
             wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Offline");
             if (website->status_code) {
@@ -3408,7 +3305,7 @@ static void draw_live_status_content(HDC hdc, AppState *app, const Entry *entry,
             } else {
                 wcscpy_s(detail_text, ARRAY_COUNT(detail_text), website->status);
             }
-            value_color = RGB(0xF8, 0x71, 0x71);
+            value_color = app->colors.failure_text;
         }
         wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open website");
     } else {
@@ -3421,13 +3318,13 @@ static void draw_live_status_content(HDC hdc, AppState *app, const Entry *entry,
                        memory_mb, (unsigned long)process->process_count,
                        process->process_count == 1 ? L"" : L"es");
             wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to restart  \x00B7  right-click for controls");
-            value_color = RGB(0x4A, 0xDE, 0x80);
+            value_color = app->colors.success_text;
         } else {
             wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Not running");
             swprintf_s(detail_text, ARRAY_COUNT(detail_text), L"Target: %ls",
                        entry->command ? entry->command : L"");
             wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to start  \x00B7  right-click for controls");
-            value_color = RGB(0xF8, 0x71, 0x71);
+            value_color = app->colors.failure_text;
         }
     }
     draw_text_line(hdc, value_text, value_rect, app->font_card_title,
@@ -3669,7 +3566,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                 card_rect.right - CARD_PAD,
                 card_rect.bottom - CARD_PAD
             };
-            HBRUSH dot_brush = CreateSolidBrush(RGB(0x4A, 0xDE, 0x80));
+            HBRUSH dot_brush = CreateSolidBrush(app->colors.success_text);
             HGDIOBJ old_brush = SelectObject(memdc, dot_brush);
             HGDIOBJ old_pen = SelectObject(memdc, GetStockObject(NULL_PEN));
             Ellipse(memdc, dot_rect.left, dot_rect.top, dot_rect.right, dot_rect.bottom);
@@ -4221,19 +4118,6 @@ static void init_fonts_brushes(AppState *app) {
     app->brush_border = CreateSolidBrush(app->colors.interface_border);
 }
 
-static bool entry_list_append(EntryList *list, const Entry *entry) {
-    if (list->count == list->capacity) {
-        int new_capacity = list->capacity == 0 ? 8 : list->capacity * 2;
-        Entry *items = (Entry *)realloc(list->items, (size_t)new_capacity * sizeof(Entry));
-        if (!items) return false;
-        list->items = items;
-        list->capacity = new_capacity;
-    }
-    list->items[list->count] = *entry;
-    list->count++;
-    return true;
-}
-
 static bool has_entry_with_command(const AppState *app, const wchar_t *command) {
     int i;
     for (i = 0; i < app->entries.count; ++i) {
@@ -4374,105 +4258,6 @@ static bool has_entry_with_title_in_category(const AppState *app, const wchar_t 
         }
     }
     return false;
-}
-
-static wchar_t *decode_script_file_bytes(const unsigned char *data, DWORD size) {
-    if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) {
-        size_t char_count = (size - 2) / sizeof(wchar_t);
-        wchar_t *wide = (wchar_t *)calloc(char_count + 1, sizeof(wchar_t));
-        if (!wide) return NULL;
-        memcpy(wide, data + 2, char_count * sizeof(wchar_t));
-        return wide;
-    }
-    if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
-        data += 3;
-        size -= 3;
-    }
-    {
-        int needed = MultiByteToWideChar(CP_UTF8, 0, (const char *)data, (int)size, NULL, 0);
-        wchar_t *wide;
-        if (needed <= 0) return wcsdup_local(L"");
-        wide = (wchar_t *)calloc((size_t)needed + 1, sizeof(wchar_t));
-        if (!wide) return NULL;
-        MultiByteToWideChar(CP_UTF8, 0, (const char *)data, (int)size, wide, needed);
-        return wide;
-    }
-}
-
-static bool read_script_file_lines(const wchar_t *path, wchar_t ***out_lines, int *out_count) {
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    LARGE_INTEGER size = {0};
-    unsigned char *raw = NULL;
-    DWORD read_bytes = 0;
-    wchar_t *text = NULL;
-    wchar_t **lines = NULL;
-    int count = 0;
-    int cap = 0;
-    const wchar_t *p;
-    bool ok = false;
-
-    if (file == INVALID_HANDLE_VALUE) return false;
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 4 * 1024 * 1024) {
-        CloseHandle(file);
-        return false;
-    }
-    raw = (unsigned char *)calloc((size_t)size.QuadPart + 1, 1);
-    if (!raw) {
-        CloseHandle(file);
-        return false;
-    }
-    if (!ReadFile(file, raw, (DWORD)size.QuadPart, &read_bytes, NULL)) {
-        free(raw);
-        CloseHandle(file);
-        return false;
-    }
-    CloseHandle(file);
-
-    text = decode_script_file_bytes(raw, read_bytes);
-    free(raw);
-    if (!text) return false;
-
-    p = text;
-    while (*p) {
-        const wchar_t *line_start = p;
-        const wchar_t *line_end;
-        wchar_t *line;
-        size_t len;
-        while (*p && *p != L'\n') p++;
-        line_end = p;
-        if (line_end > line_start && line_end[-1] == L'\r') line_end--;
-        len = (size_t)(line_end - line_start);
-        line = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
-        if (!line) goto fail;
-        if (len > 0) memcpy(line, line_start, len * sizeof(wchar_t));
-        if (count == cap) {
-            int new_cap = cap == 0 ? 16 : cap * 2;
-            wchar_t **new_lines = (wchar_t **)realloc(lines, (size_t)new_cap * sizeof(wchar_t *));
-            if (!new_lines) {
-                free(line);
-                goto fail;
-            }
-            lines = new_lines;
-            cap = new_cap;
-        }
-        lines[count++] = line;
-        if (*p == L'\n') p++;
-    }
-    while (count > 0 && lines[count - 1][0] == L'\0') {
-        free(lines[--count]);
-    }
-
-    ok = true;
-    *out_lines = lines;
-    *out_count = count;
-
-fail:
-    free(text);
-    if (!ok) {
-        while (count > 0) free(lines[--count]);
-        free(lines);
-    }
-    return ok;
 }
 
 /* ── Batch-to-PowerShell conversion ──────────────────────────────────────── */
@@ -4676,8 +4461,13 @@ static bool bat_segment_blocks(const wchar_t **lines, int count, BatBlock **out_
         top.end = first_label_line;
         top.kind = BLOCK_TOPLEVEL;
         top.self_goto_line = -1;
-        blocks = (BatBlock *)realloc(blocks, (size_t)(block_count + 1) * sizeof(BatBlock));
-        if (!blocks) return false;
+        BatBlock *grown = (BatBlock *)realloc(
+            blocks, (size_t)(block_count + 1) * sizeof(BatBlock));
+        if (!grown) {
+            free(blocks);
+            return false;
+        }
+        blocks = grown;
         memmove(blocks + 1, blocks, (size_t)block_count * sizeof(BatBlock));
         blocks[0] = top;
         block_count++;
@@ -5224,35 +5014,29 @@ static bool build_batch_script_entry(AppState *app, const wchar_t *path, Entry *
     int ps_count = 0;
     wchar_t *filename;
     wchar_t full_path[MAX_PATH];
-    int i;
 
     title_from_exe_path(path, title, ARRAY_COUNT(title));
     if (has_entry_with_title_in_category(app, title, L"General")) return false;
     if (!read_script_file_lines(path, &src_lines, &src_count)) return false;
 
     if (!convert_batch_to_powershell((const wchar_t **)src_lines, src_count, &ps_lines, &ps_count)) {
-        for (i = 0; i < src_count; ++i) free(src_lines[i]);
-        free(src_lines);
+        free_script_lines(src_lines, src_count);
         return false;
     }
-    for (i = 0; i < src_count; ++i) free(src_lines[i]);
-    free(src_lines);
+    free_script_lines(src_lines, src_count);
 
     if (!ensure_scripts_dir(app)) {
-        for (i = 0; i < ps_count; ++i) free(ps_lines[i]);
-        free(ps_lines);
+        free_script_lines(ps_lines, ps_count);
         return false;
     }
     filename = make_unique_script_filename(app, title);
     if (!filename || !resolve_script_file_path(app, filename, full_path, ARRAY_COUNT(full_path)) ||
         !write_script_lines_to_file(full_path, ps_lines, ps_count, FILE_ATTRIBUTE_NORMAL)) {
         free(filename);
-        for (i = 0; i < ps_count; ++i) free(ps_lines[i]);
-        free(ps_lines);
+        free_script_lines(ps_lines, ps_count);
         return false;
     }
-    for (i = 0; i < ps_count; ++i) free(ps_lines[i]);
-    free(ps_lines);
+    free_script_lines(ps_lines, ps_count);
 
     memset(out_entry, 0, sizeof(*out_entry));
     out_entry->sort_order = -1;
@@ -5718,6 +5502,7 @@ static void edit_entry_at(AppState *app, int index) {
 
 static void new_card_with_category(AppState *app, const wchar_t *category_name) {
     Entry entry;
+    Entry *added_entry;
     const wchar_t **category_names;
     bool confirmed;
     if (!app) return;
@@ -5745,7 +5530,8 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
         return;
     }
 
-    if (!entry_list_append(&app->entries, &entry)) {
+    added_entry = entry_list_append(&app->entries, &entry);
+    if (!added_entry) {
         free_entry(&entry);
         show_error_box(L"LaunchBox Error", L"Out of memory while creating command.");
         return;
@@ -5757,12 +5543,12 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
     if (!save_app_config(app)) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
-    if (entry.rss_url && entry.rss_url[0]) {
+    if (added_entry->rss_url && added_entry->rss_url[0]) {
         initialize_rss_states(app);
         start_all_rss_fetches(app);
     }
     recalc_layout(app, app->form_w, app->form_h);
-    ensure_category_cards_visible(app, find_category_index(app, entry.category));
+    ensure_category_cards_visible(app, find_category_index(app, added_entry->category));
     InvalidateRect(app->hwnd, NULL, FALSE);
 }
 
@@ -5802,57 +5588,29 @@ static void delete_entry_at(AppState *app, int index) {
 
 static void duplicate_entry_at(AppState *app, int index) {
     Entry copy;
+    Entry *added_entry;
     const Entry *src;
     wchar_t title_copy[300];
-    int i;
 
     if (!app || index < 0 || index >= app->entries.count) return;
     src = &app->entries.items[index];
 
-    memset(&copy, 0, sizeof(copy));
     swprintf(title_copy, ARRAY_COUNT(title_copy), L"%ls (Copy)", src->title ? src->title : L"");
-    copy.category = wcsdup_local(entry_category_name(src));
-    copy.title = wcsdup_local(title_copy);
-    copy.description = wcsdup_local(src->description ? src->description : L"");
-    copy.command = wcsdup_local(src->command ? src->command : L"");
-    copy.arguments = wcsdup_local(src->arguments ? src->arguments : L"");
-    copy.working_directory = wcsdup_local(src->working_directory ? src->working_directory : L"");
-    copy.script_file = wcsdup_local(src->script_file ? src->script_file : L"");
-    copy.rss_url = wcsdup_local(src->rss_url ? src->rss_url : L"");
-    copy.card_type = wcsdup_local(src->card_type ? src->card_type : L"");
-    copy.prompt_label = wcsdup_local(src->prompt_label ? src->prompt_label : L"");
-    copy.prompt_default = wcsdup_local(src->prompt_default ? src->prompt_default : L"");
-    copy.primary_label = wcsdup_local(src->primary_label ? src->primary_label : L"");
-    copy.secondary_label = wcsdup_local(src->secondary_label ? src->secondary_label : L"");
-    copy.secondary_command = wcsdup_local(src->secondary_command ? src->secondary_command : L"");
-    copy.secondary_arguments = wcsdup_local(src->secondary_arguments ? src->secondary_arguments : L"");
-    copy.run_hidden = src->run_hidden;
-    copy.keep_open = src->keep_open;
-    copy.elevated = src->elevated;
-    copy.confirm_before_launch = src->confirm_before_launch;
-    copy.sort_order = -1;
-    copy.script_count = src->script_count;
-    if (src->script_count > 0) {
-        copy.script_lines = (wchar_t **)calloc((size_t)src->script_count, sizeof(wchar_t *));
-        if (!copy.script_lines) {
-            free_entry(&copy);
-            show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
-            return;
-        }
-        for (i = 0; i < src->script_count; ++i) {
-            copy.script_lines[i] = wcsdup_local(src->script_lines[i]);
-        }
+    if (!entry_clone(&copy, src)) {
+        show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
+        return;
     }
-    if (!copy.category || !copy.title || !copy.description || !copy.command || !copy.arguments ||
-        !copy.working_directory || !copy.script_file || !copy.rss_url || !copy.card_type ||
-        !copy.prompt_label || !copy.prompt_default || !copy.primary_label || !copy.secondary_label ||
-        !copy.secondary_command || !copy.secondary_arguments) {
+    free(copy.title);
+    copy.title = wcsdup_local(title_copy);
+    copy.sort_order = -1;
+    if (!copy.title) {
         free_entry(&copy);
         show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
         return;
     }
 
-    if (!entry_list_append(&app->entries, &copy)) {
+    added_entry = entry_list_append(&app->entries, &copy);
+    if (!added_entry) {
         free_entry(&copy);
         show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
         return;
@@ -5865,7 +5623,7 @@ static void duplicate_entry_at(AppState *app, int index) {
         show_error_box(L"LaunchBox Error", L"Failed to save config file.");
     }
     recalc_layout(app, app->form_w, app->form_h);
-    ensure_category_cards_visible(app, find_category_index(app, copy.category));
+    ensure_category_cards_visible(app, find_category_index(app, added_entry->category));
     InvalidateRect(app->hwnd, NULL, FALSE);
 }
 
@@ -6432,8 +6190,8 @@ static void paint_category_combo_item(HDC hdc, const RECT *rect, AppState *app,
 
 static bool draw_category_combo_item(AppState *app, const DRAWITEMSTRUCT *draw) {
     wchar_t *text;
-    RECT paint_rect = draw->rcItem;
-    HDC paint_dc = draw->hDC;
+    RECT paint_rect;
+    HDC paint_dc;
     HDC memdc = NULL;
     HBITMAP bitmap = NULL;
     HGDIOBJ old_bitmap = NULL;
@@ -6441,6 +6199,8 @@ static bool draw_category_combo_item(AppState *app, const DRAWITEMSTRUCT *draw) 
     int height;
 
     if (!draw || draw->CtlID != IDC_CATEGORY_COMBO || draw->itemID == (UINT)-1) return false;
+    paint_rect = draw->rcItem;
+    paint_dc = draw->hDC;
 
     text = get_category_combo_item_text(draw->hwndItem, (int)draw->itemID);
     if (!text) return true;
@@ -7213,7 +6973,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     g_app.search_match_card = -1;
     g_app.card_drag_target_category = -1;
     g_app.card_drag_target_card = -1;
-    init_palette(&g_app.colors);
+    palette_init(&g_app.colors);
 
     GetModuleFileNameW(NULL, g_app.exe_path, ARRAY_COUNT(g_app.exe_path));
     if (!acquire_single_instance(&g_app)) {

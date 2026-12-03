@@ -58,7 +58,7 @@ int main(void) {
     int passed = 0;
     colors.application_background = RGB(0x1A, 0x1D, 0x23);
     colors.card_background = RGB(0x25, 0x28, 0x30);
-    colors.card_hover_background = RGB(0x2E, 0x32, 0x3C);
+    colors.card_hover_background = RGB(0x1E, 0x3A, 0x5F);
     colors.primary_accent = RGB(0x3B, 0x82, 0xF6);
     colors.hover_accent = RGB(0x60, 0xA5, 0xFA);
     colors.admin_badge_background = RGB(0x4A, 0x1F, 0x24);
@@ -68,6 +68,10 @@ int main(void) {
     colors.muted_text = RGB(0x6B, 0x72, 0x80);
     colors.monospace_text = RGB(0x86, 0xEF, 0xAC);
     colors.interface_border = RGB(0x37, 0x40, 0x4E);
+    colors.success_text = RGB(0x4A, 0xDE, 0x80);
+    colors.failure_text = RGB(0xF8, 0x71, 0x71);
+    colors.graph_primary_line = RGB(0x60, 0xA5, 0xFA);
+    colors.graph_secondary_line = RGB(0x86, 0xEF, 0xAC);
     if (!write_fixture(input_path)) goto done;
     if (load_config_from_file(input_path, &entries, &colors, &needs_save) != JSON_LOAD_OK ||
         entries.count != 2 || !needs_save) goto done;
@@ -92,11 +96,19 @@ int main(void) {
         !strstr(saved, "secondaryCommand") || !strstr(saved, "successSound") ||
         !strstr(saved, "Already & Escaped") || strstr(saved, "Research && Development") ||
         !strstr(saved, "\"colors\"") || !strstr(saved, "\"cards\"") ||
-        !strstr(saved, "\"primaryAccent\": \"#3B82F6\"")) goto done;
+        !strstr(saved, "\"primaryAccent\": \"#3B82F6\"") ||
+        !strstr(saved, "\"successText\": \"#4ADE80\"") ||
+        !strstr(saved, "\"failureText\": \"#F87171\"") ||
+        !strstr(saved, "\"graphPrimaryLine\": \"#60A5FA\"") ||
+        !strstr(saved, "\"graphSecondaryLine\": \"#86EFAC\"")) goto done;
     needs_save = true;
     if (load_config_from_file(output_path, &reloaded, &reloaded_colors, &needs_save) != JSON_LOAD_OK ||
         reloaded.count != 2 || needs_save || reloaded_colors.primary_accent != colors.primary_accent ||
-        reloaded_colors.primary_text != colors.primary_text) goto done;
+        reloaded_colors.primary_text != colors.primary_text ||
+        reloaded_colors.success_text != colors.success_text ||
+        reloaded_colors.failure_text != colors.failure_text ||
+        reloaded_colors.graph_primary_line != colors.graph_primary_line ||
+        reloaded_colors.graph_secondary_line != colors.graph_secondary_line) goto done;
     if (_wfopen_s(&protected_file, protected_path, L"wb") != 0 || !protected_file) goto done;
     if (fwrite("preserve", 1, 8, protected_file) != 8) {
         fclose(protected_file);

@@ -16,6 +16,12 @@ typedef struct {
     COLORREF muted_text;
     COLORREF monospace_text;
     COLORREF interface_border;
+    COLORREF success_text;
+    COLORREF failure_text;
+    COLORREF graph_primary_line;
+    COLORREF graph_secondary_line;
 } Palette;
+
+void palette_init(Palette *palette);
 
 #endif

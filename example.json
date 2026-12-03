@@ -2,7 +2,7 @@
   "colors": {
     "applicationBackground": "#1A1D23",
     "cardBackground": "#252830",
-    "cardHoverBackground": "#2E323C",
+    "cardHoverBackground": "#1E3A5F",
     "primaryAccent": "#3B82F6",
     "hoverAccent": "#60A5FA",
     "adminBadgeBackground": "#4A1F24",
@@ -11,7 +11,11 @@
     "primaryText": "#E5E7EB",
     "mutedText": "#6B7280",
     "monospaceText": "#86EFAC",
-    "interfaceBorder": "#37404E"
+    "interfaceBorder": "#37404E",
+    "successText": "#4ADE80",
+    "failureText": "#F87171",
+    "graphPrimaryLine": "#60A5FA",
+    "graphSecondaryLine": "#86EFAC"
   },
   "cards": [
   {

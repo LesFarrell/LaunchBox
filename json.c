@@ -38,55 +38,6 @@ static wchar_t *utf8_to_wide_dup(const char *src) {
     return dst;
 }
 
-void free_entry(Entry *entry) {
-    int i;
-    free(entry->category);
-    free(entry->title);
-    free(entry->description);
-    free(entry->command);
-    free(entry->arguments);
-    free(entry->working_directory);
-    for (i = 0; i < entry->script_count; ++i) {
-        free(entry->script_lines[i]);
-    }
-    free(entry->script_lines);
-    free(entry->script_file);
-    free(entry->rss_url);
-    free(entry->card_type);
-    free(entry->prompt_label);
-    free(entry->prompt_default);
-    free(entry->primary_label);
-    free(entry->secondary_label);
-    free(entry->secondary_command);
-    free(entry->secondary_arguments);
-    free(entry->sound);
-    free(entry->success_sound);
-    free(entry->failure_sound);
-    memset(entry, 0, sizeof(*entry));
-}
-
-void free_entries(EntryList *list) {
-    int i;
-    for (i = 0; i < list->count; ++i) {
-        free_entry(&list->items[i]);
-    }
-    free(list->items);
-    memset(list, 0, sizeof(*list));
-}
-
-static bool append_entry(EntryList *list, const Entry *entry) {
-    if (list->count == list->capacity) {
-        int new_capacity = list->capacity == 0 ? 8 : list->capacity * 2;
-        Entry *items = (Entry *)realloc(list->items, (size_t)new_capacity * sizeof(Entry));
-        if (!items) return false;
-        list->items = items;
-        list->capacity = new_capacity;
-    }
-    list->items[list->count] = *entry;
-    list->count++;
-    return true;
-}
-
 static void skip_ws(JsonParser *p) {
     while (*p->cur == ' ' || *p->cur == '\t' || *p->cur == '\r' || *p->cur == '\n') {
         p->cur++;
@@ -307,8 +258,9 @@ static bool skip_json_value(JsonParser *p) {
     skip_ws(p);
     if (*p->cur == '"') {
         char *s = parse_json_string_utf8(p);
+        bool ok = s != NULL;
         free(s);
-        return s != NULL;
+        return ok;
     }
     if (*p->cur == '{') return skip_json_object(p);
     if (*p->cur == '[') return skip_json_array(p);
@@ -520,7 +472,7 @@ static bool parse_entries_array(JsonParser *p, EntryList *list) {
             free_entry(&entry);
             return false;
         }
-        if (!append_entry(list, &entry)) {
+        if (!entry_list_append(list, &entry)) {
             free_entry(&entry);
             return false;
         }
@@ -544,7 +496,11 @@ enum {
     COLOR_MUTED_TEXT = 1u << 9,
     COLOR_MONOSPACE_TEXT = 1u << 10,
     COLOR_INTERFACE_BORDER = 1u << 11,
-    COLOR_ALL = (1u << 12) - 1
+    COLOR_SUCCESS_TEXT = 1u << 12,
+    COLOR_FAILURE_TEXT = 1u << 13,
+    COLOR_GRAPH_PRIMARY_LINE = 1u << 14,
+    COLOR_GRAPH_SECONDARY_LINE = 1u << 15,
+    COLOR_ALL = (1u << 16) - 1
 };
 
 static bool parse_color_value(JsonParser *p, COLORREF *out) {
@@ -606,6 +562,15 @@ static bool parse_colors_object(JsonParser *p, Palette *colors, unsigned *mask) 
         } else if (strcmp(key, "interfaceBorder") == 0 || strcmp(key, "controlBorder") == 0 ||
                    strcmp(key, "border") == 0) {
             destination = &colors->interface_border; bit = COLOR_INTERFACE_BORDER;
+        } else if (strcmp(key, "successText") == 0 || strcmp(key, "success") == 0) {
+            destination = &colors->success_text; bit = COLOR_SUCCESS_TEXT;
+        } else if (strcmp(key, "failureText") == 0 || strcmp(key, "failure") == 0 ||
+                   strcmp(key, "errorText") == 0) {
+            destination = &colors->failure_text; bit = COLOR_FAILURE_TEXT;
+        } else if (strcmp(key, "graphPrimaryLine") == 0) {
+            destination = &colors->graph_primary_line; bit = COLOR_GRAPH_PRIMARY_LINE;
+        } else if (strcmp(key, "graphSecondaryLine") == 0) {
+            destination = &colors->graph_secondary_line; bit = COLOR_GRAPH_SECONDARY_LINE;
         }
         if (destination) {
             ok = parse_color_value(p, destination);
@@ -845,7 +810,11 @@ bool save_config_to_file(const wchar_t *config_path, const EntryList *entries,
     ok = ok && buf_append_color(&buf, &len, &cap, "primaryText", colors->primary_text, false);
     ok = ok && buf_append_color(&buf, &len, &cap, "mutedText", colors->muted_text, false);
     ok = ok && buf_append_color(&buf, &len, &cap, "monospaceText", colors->monospace_text, false);
-    ok = ok && buf_append_color(&buf, &len, &cap, "interfaceBorder", colors->interface_border, true);
+    ok = ok && buf_append_color(&buf, &len, &cap, "interfaceBorder", colors->interface_border, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "successText", colors->success_text, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "failureText", colors->failure_text, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "graphPrimaryLine", colors->graph_primary_line, false);
+    ok = ok && buf_append_color(&buf, &len, &cap, "graphSecondaryLine", colors->graph_secondary_line, true);
     ok = ok && buf_append_str(&buf, &len, &cap, "  },\r\n  \"cards\": [\r\n");
     for (i = 0; ok && i < entries->count; ++i) {
         const Entry *entry = &entries->items[i];

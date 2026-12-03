@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <stdbool.h>
 #include "palette.h"
-#include "json.h"
+#include "entry.h"
 
 /* Shows a modal, palette-matched prompt for a single line of text.
    Returns a heap string (caller frees with free()) or NULL if cancelled/OOM. */

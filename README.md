@@ -39,6 +39,19 @@ Run the parser tests with warnings treated as errors, then build the executable:
 
 The output is `launchbox.exe` in the project folder.
 
+### Source layout
+
+- `launchbox.c` owns application startup, top-level state, layout, rendering, and Windows message routing.
+- `entry.c` owns `Entry`/`EntryList` allocation, cloning, appending, and cleanup.
+- `entry_kind.c` centralizes card-type classification used by rendering and behavior.
+- `json.c` loads and atomically saves configuration data.
+- `palette.c` defines the built-in colour defaults.
+- `script_io.c` decodes UTF-8/UTF-16 script files into lines.
+- `feed_parser.c` decodes RSS/Atom documents and extracts feed items.
+- `dialogs.c` implements palette-matched prompts, menus, messages, and the card editor.
+
+`build_launchbox.bat test` runs dedicated model, card-type, script I/O, feed parser, and JSON tests before building the application.
+
 ## Using the interface
 
 - Click a category header to collapse or expand it.
@@ -465,7 +478,7 @@ The current configuration shape is:
   "colors": {
     "applicationBackground": "#1A1D23",
     "cardBackground": "#252830",
-    "cardHoverBackground": "#2E323C",
+    "cardHoverBackground": "#1E3A5F",
     "primaryAccent": "#3B82F6",
     "hoverAccent": "#60A5FA",
     "adminBadgeBackground": "#4A1F24",
@@ -474,7 +487,11 @@ The current configuration shape is:
     "primaryText": "#E5E7EB",
     "mutedText": "#6B7280",
     "monospaceText": "#86EFAC",
-    "interfaceBorder": "#37404E"
+    "interfaceBorder": "#37404E",
+    "successText": "#4ADE80",
+    "failureText": "#F87171",
+    "graphPrimaryLine": "#60A5FA",
+    "graphSecondaryLine": "#86EFAC"
   },
   "cards": [
     {

@@ -8,6 +8,12 @@
 #include <string.h>
 #include <wchar.h>
 
+static int get_modal_message(MSG *msg) {
+    int result = GetMessageW(msg, NULL, 0, 0);
+    if (result == 0) PostQuitMessage((int)msg->wParam);
+    return result;
+}
+
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -260,7 +266,7 @@ static void prompt_run_modal_loop(HWND owner, HWND hwnd, PromptState *ps) {
     SetFocus(ps->edit);
     SendMessageW(ps->edit, EM_SETSEL, 0, -1);
 
-    while (!ps->done && GetMessageW(&msg, NULL, 0, 0)) {
+    while (!ps->done && get_modal_message(&msg) > 0) {
         if (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) {
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
                 SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_PROMPT_OK, BN_CLICKED), 0);
@@ -583,7 +589,7 @@ static int run_message_window(HWND owner, const Palette *colors, const wchar_t *
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
 
-    while (!ms.done && GetMessageW(&msg, NULL, 0, 0)) {
+    while (!ms.done && get_modal_message(&msg) > 0) {
         if (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) {
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
                 SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(600, BN_CLICKED), 0);
@@ -837,7 +843,7 @@ int show_context_menu(HWND owner, const Palette *colors, int screen_x, int scree
     UpdateWindow(hwnd);
     SetCapture(hwnd);
 
-    while (!ms.done && GetMessageW(&msg, NULL, 0, 0)) {
+    while (!ms.done && get_modal_message(&msg) > 0) {
         if (msg.message == WM_LBUTTONDOWN || msg.message == WM_RBUTTONDOWN) {
             POINT pt = msg.pt;
             RECT r;
@@ -1605,7 +1611,7 @@ static void entry_form_run_modal_loop(HWND owner, HWND hwnd, EntryFormState *fs)
     SetForegroundWindow(hwnd);
     SetFocus(fs->field_edits[0]);
 
-    while (!fs->done && GetMessageW(&msg, NULL, 0, 0)) {
+    while (!fs->done && get_modal_message(&msg) > 0) {
         if (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) {
             if (entry_form_handle_enter_escape(hwnd, fs, &msg)) continue;
             if (IsDialogMessageW(hwnd, &msg)) continue;

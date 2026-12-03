@@ -39,7 +39,7 @@ if not entries:
 COL = {
     "BgDark":    "#1A1D23",
     "BgCard":    "#252830",
-    "BgCardHov": "#2E323C",
+    "BgCardHov": "#3D424E",
     "Accent":    "#3B82F6",
     "AccentHov": "#60A5FA",
     "TextPrim":  "#E5E7EB",
