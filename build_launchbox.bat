@@ -59,7 +59,7 @@ if /i "%~1"=="test" (
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 )
 
-cl.exe /nologo /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entry.c entry_kind.c palette.c script_io.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
+cl.exe /nologo /W4 /WX /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entry.c entry_kind.c palette.c script_io.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
 set "BUILD_ERROR=!errorlevel!"
 del /q launchbox.obj entry.obj entry_kind.obj palette.obj script_io.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
 if not "!BUILD_ERROR!"=="0" exit /b !BUILD_ERROR!

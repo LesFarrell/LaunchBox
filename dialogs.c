@@ -1433,7 +1433,7 @@ static void entry_form_update_button_hover(HWND hwnd, EntryFormState *fs, int x,
     }
 }
 
-static void entry_form_collect_values(EntryFormState *fs) {
+static bool entry_form_collect_values(EntryFormState *fs) {
     int i;
     for (i = 0; i < FORM_FIELD_COUNT; ++i) {
         if (i == FORM_CARD_TYPE_INDEX) {
@@ -1449,12 +1449,13 @@ static void entry_form_collect_values(EntryFormState *fs) {
     }
     {
         int len = GetWindowTextLengthW(fs->script_edit);
+        wchar_t *script_value = (wchar_t *)calloc((size_t)len + 1, sizeof(wchar_t));
+        if (!script_value) return false;
+        GetWindowTextW(fs->script_edit, script_value, len + 1);
         free(fs->script_value);
-        fs->script_value = (wchar_t *)calloc((size_t)len + 1, sizeof(wchar_t));
-        if (fs->script_value) {
-            GetWindowTextW(fs->script_edit, fs->script_value, len + 1);
-        }
+        fs->script_value = script_value;
     }
+    return true;
 }
 
 static LRESULT entry_form_handle_command(HWND hwnd, EntryFormState *fs, WPARAM wParam) {
@@ -1479,7 +1480,11 @@ static LRESULT entry_form_handle_command(HWND hwnd, EntryFormState *fs, WPARAM w
     }
 
     if (id == IDC_FORM_SAVE) {
-        entry_form_collect_values(fs);
+        if (!entry_form_collect_values(fs)) {
+            show_message_dialog(hwnd, fs->colors, L"LaunchBox Error",
+                                L"There was not enough memory to collect the card values.");
+            return 0;
+        }
         fs->confirmed = true;
         fs->done = true;
         DestroyWindow(hwnd);
@@ -1623,26 +1628,26 @@ static void entry_form_run_modal_loop(HWND owner, HWND hwnd, EntryFormState *fs)
     SetActiveWindow(owner);
 }
 
-static void entry_form_split_script(EntryFormState *fs, Entry *entry) {
+static bool entry_form_split_script(const wchar_t *script_value,
+                                    wchar_t ***out_lines, int *out_count) {
     wchar_t **lines = NULL;
     int count = 0;
-    wchar_t *cursor = fs->script_value;
+    const wchar_t *cursor = script_value;
 
     while (cursor && *cursor) {
-        wchar_t *line_end = cursor;
-        wchar_t *next;
+        const wchar_t *line_end = cursor;
+        const wchar_t *next;
         wchar_t **grown;
         size_t line_len;
         while (*line_end && *line_end != L'\r' && *line_end != L'\n') line_end++;
         line_len = (size_t)(line_end - cursor);
 
         grown = (wchar_t **)realloc(lines, (size_t)(count + 1) * sizeof(wchar_t *));
-        if (!grown) break;
+        if (!grown) goto fail;
         lines = grown;
         lines[count] = (wchar_t *)calloc(line_len + 1, sizeof(wchar_t));
-        if (lines[count]) {
-            memcpy(lines[count], cursor, line_len * sizeof(wchar_t));
-        }
+        if (!lines[count]) goto fail;
+        memcpy(lines[count], cursor, line_len * sizeof(wchar_t));
         count++;
 
         next = line_end;
@@ -1651,43 +1656,66 @@ static void entry_form_split_script(EntryFormState *fs, Entry *entry) {
         cursor = next;
     }
 
-    entry->script_lines = lines;
-    entry->script_count = count;
+    *out_lines = lines;
+    *out_count = count;
+    return true;
+
+fail:
+    while (count > 0) free(lines[--count]);
+    free(lines);
+    return false;
 }
 
-static void entry_form_apply_values(EntryFormState *fs, Entry *entry) {
-    free(entry->title); entry->title = _wcsdup(fs->field_values[0]);
-    free(entry->description); entry->description = _wcsdup(fs->field_values[1]);
-    free(entry->command); entry->command = _wcsdup(fs->field_values[2]);
-    free(entry->arguments); entry->arguments = _wcsdup(fs->field_values[3]);
-    free(entry->working_directory); entry->working_directory = _wcsdup(fs->field_values[4]);
-    free(entry->rss_url); entry->rss_url = _wcsdup(fs->field_values[FORM_RSS_URL_INDEX]);
-    free(entry->card_type); entry->card_type = _wcsdup(fs->field_values[FORM_CARD_TYPE_INDEX]);
-    free(entry->prompt_label); entry->prompt_label = _wcsdup(fs->field_values[FORM_PROMPT_LABEL_INDEX]);
-    free(entry->prompt_default); entry->prompt_default = _wcsdup(fs->field_values[FORM_PROMPT_DEFAULT_INDEX]);
-    free(entry->primary_label); entry->primary_label = _wcsdup(fs->field_values[FORM_PRIMARY_LABEL_INDEX]);
-    free(entry->secondary_label); entry->secondary_label = _wcsdup(fs->field_values[FORM_SECONDARY_LABEL_INDEX]);
-    free(entry->secondary_command); entry->secondary_command = _wcsdup(fs->field_values[FORM_SECONDARY_COMMAND_INDEX]);
-    free(entry->secondary_arguments); entry->secondary_arguments = _wcsdup(fs->field_values[FORM_SECONDARY_ARGUMENTS_INDEX]);
-    free(entry->sound); entry->sound = _wcsdup(fs->field_values[FORM_SOUND_INDEX]);
-    free(entry->success_sound); entry->success_sound = _wcsdup(fs->field_values[FORM_SUCCESS_SOUND_INDEX]);
-    free(entry->failure_sound); entry->failure_sound = _wcsdup(fs->field_values[FORM_FAILURE_SOUND_INDEX]);
-    if (entry_form_is_known_special_type(entry->card_type)) {
-        free(entry->rss_url);
-        entry->rss_url = _wcsdup(L"");
-    }
-    free(entry->category); entry->category = _wcsdup(fs->field_values[FORM_CATEGORY_INDEX]);
-    entry->run_hidden = fs->check_values[0];
-    entry->keep_open = fs->check_values[1];
-    entry->elevated = fs->check_values[2];
-    entry->confirm_before_launch = fs->check_values[3];
+static bool entry_form_replace_text(wchar_t **target, const wchar_t *value) {
+    wchar_t *replacement = _wcsdup(value ? value : L"");
+    if (!replacement) return false;
+    free(*target);
+    *target = replacement;
+    return true;
+}
 
-    {
-        int i;
-        for (i = 0; i < entry->script_count; ++i) free(entry->script_lines[i]);
-        free(entry->script_lines);
+static bool entry_form_apply_values(EntryFormState *fs, Entry *entry) {
+    Entry updated;
+    wchar_t **script_lines = NULL;
+    int script_count = 0;
+    int i;
+    if (!entry_clone(&updated, entry)) return false;
+    if (!entry_form_split_script(fs->script_value, &script_lines, &script_count) ||
+        !entry_form_replace_text(&updated.title, fs->field_values[0]) ||
+        !entry_form_replace_text(&updated.description, fs->field_values[1]) ||
+        !entry_form_replace_text(&updated.command, fs->field_values[2]) ||
+        !entry_form_replace_text(&updated.arguments, fs->field_values[3]) ||
+        !entry_form_replace_text(&updated.working_directory, fs->field_values[4]) ||
+        !entry_form_replace_text(&updated.rss_url, fs->field_values[FORM_RSS_URL_INDEX]) ||
+        !entry_form_replace_text(&updated.card_type, fs->field_values[FORM_CARD_TYPE_INDEX]) ||
+        !entry_form_replace_text(&updated.prompt_label, fs->field_values[FORM_PROMPT_LABEL_INDEX]) ||
+        !entry_form_replace_text(&updated.prompt_default, fs->field_values[FORM_PROMPT_DEFAULT_INDEX]) ||
+        !entry_form_replace_text(&updated.primary_label, fs->field_values[FORM_PRIMARY_LABEL_INDEX]) ||
+        !entry_form_replace_text(&updated.secondary_label, fs->field_values[FORM_SECONDARY_LABEL_INDEX]) ||
+        !entry_form_replace_text(&updated.secondary_command, fs->field_values[FORM_SECONDARY_COMMAND_INDEX]) ||
+        !entry_form_replace_text(&updated.secondary_arguments, fs->field_values[FORM_SECONDARY_ARGUMENTS_INDEX]) ||
+        !entry_form_replace_text(&updated.sound, fs->field_values[FORM_SOUND_INDEX]) ||
+        !entry_form_replace_text(&updated.success_sound, fs->field_values[FORM_SUCCESS_SOUND_INDEX]) ||
+        !entry_form_replace_text(&updated.failure_sound, fs->field_values[FORM_FAILURE_SOUND_INDEX]) ||
+        !entry_form_replace_text(&updated.category, fs->field_values[FORM_CATEGORY_INDEX]) ||
+        (entry_form_is_known_special_type(updated.card_type) &&
+         !entry_form_replace_text(&updated.rss_url, L""))) {
+        for (i = 0; i < script_count; ++i) free(script_lines[i]);
+        free(script_lines);
+        free_entry(&updated);
+        return false;
     }
-    entry_form_split_script(fs, entry);
+    for (i = 0; i < updated.script_count; ++i) free(updated.script_lines[i]);
+    free(updated.script_lines);
+    updated.script_lines = script_lines;
+    updated.script_count = script_count;
+    updated.run_hidden = fs->check_values[0];
+    updated.keep_open = fs->check_values[1];
+    updated.elevated = fs->check_values[2];
+    updated.confirm_before_launch = fs->check_values[3];
+    free_entry(entry);
+    *entry = updated;
+    return true;
 }
 
 bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
@@ -1767,7 +1795,11 @@ bool prompt_entry_dialog(HWND owner, const Palette *colors, Entry *entry,
     entry_form_run_modal_loop(owner, hwnd, &fs);
 
     if (fs.confirmed) {
-        entry_form_apply_values(&fs, entry);
+        if (!entry_form_apply_values(&fs, entry)) {
+            show_message_dialog(owner, colors, L"LaunchBox Error",
+                                L"There was not enough memory to save the card values.");
+            fs.confirmed = false;
+        }
     }
     free(fs.script_value);
     return fs.confirmed;

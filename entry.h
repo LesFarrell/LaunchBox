@@ -44,6 +44,9 @@ void free_entries(EntryList *list);
 /* Deep-copies src into an empty destination. On failure, dst is left empty. */
 bool entry_clone(Entry *dst, const Entry *src);
 
+/* Deep-copies a complete list. On failure, dst is left empty. */
+bool entry_list_clone(EntryList *dst, const EntryList *src);
+
 /* Moves entry into the list and clears the source. Returns the stored entry,
    or NULL on failure with the source unchanged. */
 Entry *entry_list_append(EntryList *list, Entry *entry);

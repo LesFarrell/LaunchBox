@@ -87,8 +87,9 @@ typedef struct {
 } RunNotify;
 
 typedef struct {
-    wchar_t title[256];
-    wchar_t category[128];
+    wchar_t *title;
+    wchar_t *category;
+    int instances;
 } RunningMark;
 
 typedef struct {
@@ -108,17 +109,18 @@ typedef struct {
 } RssState;
 
 typedef struct {
-    HWND hwnd;
-    wchar_t *url;
-} RssFetchRequest;
-
-typedef struct {
     wchar_t *url;
     wchar_t *titles[RSS_MAX_ITEMS];
     wchar_t *links[RSS_MAX_ITEMS];
     int count;
     wchar_t error[160];
 } RssFetchResult;
+
+typedef struct {
+    HWND hwnd;
+    wchar_t *url;
+    RssFetchResult *result;
+} RssFetchRequest;
 
 typedef struct {
     double cpu[MONITOR_HISTORY];
@@ -163,17 +165,18 @@ typedef struct {
 } WebsiteState;
 
 typedef struct {
-    HWND hwnd;
-    wchar_t *url;
-} WebsiteRequest;
-
-typedef struct {
     wchar_t *url;
     bool online;
     DWORD status_code;
     ULONGLONG response_ms;
     wchar_t error[160];
 } WebsiteResult;
+
+typedef struct {
+    HWND hwnd;
+    wchar_t *url;
+    WebsiteResult *result;
+} WebsiteRequest;
 
 typedef struct {
     wchar_t *target;
@@ -202,18 +205,19 @@ typedef struct {
 } LiveCardState;
 
 typedef struct {
-    HWND hwnd;
-    wchar_t *type;
-    wchar_t *target;
-} LiveCardRequest;
-
-typedef struct {
     wchar_t *type;
     wchar_t *target;
     bool ok;
     wchar_t value[192];
     wchar_t detail[256];
 } LiveCardResult;
+
+typedef struct {
+    HWND hwnd;
+    wchar_t *type;
+    wchar_t *target;
+    LiveCardResult *result;
+} LiveCardRequest;
 
 enum {
     CARD_W = 280,
@@ -271,6 +275,12 @@ typedef struct {
     bool has_color;
     COLORREF color;
 } CategoryVisual;
+
+typedef struct {
+    EntryList entries;
+    CategoryVisual *categories;
+    int category_count;
+} EntryTransaction;
 
 typedef struct {
     RECT rect;
@@ -332,8 +342,9 @@ typedef struct {
     bool search_active;
     wchar_t search_text[128];
     int search_match_card;
-    RunningMark running[16];
+    RunningMark *running;
     int running_count;
+    int running_capacity;
     IconCacheItem *icon_cache;
     int icon_cache_count;
     int icon_cache_capacity;
@@ -771,22 +782,20 @@ failed:
 
 static DWORD WINAPI rss_fetch_thread_proc(LPVOID parameter) {
     RssFetchRequest *request = (RssFetchRequest *)parameter;
-    RssFetchResult *result = (RssFetchResult *)calloc(1, sizeof(RssFetchResult));
+    RssFetchResult *result = request->result;
     wchar_t *xml = NULL;
-    if (result) {
-        result->url = request->url;
-        request->url = NULL;
-        xml = download_rss_xml(result->url, result->error, ARRAY_COUNT(result->error));
-        if (xml) {
-            result->count = parse_feed_items(xml, result->titles, result->links, RSS_MAX_ITEMS);
-            if (result->count == 0 && !result->error[0]) {
-                wcscpy_s(result->error, ARRAY_COUNT(result->error), L"No news articles were found");
-            }
+    result->url = request->url;
+    request->url = NULL;
+    xml = download_rss_xml(result->url, result->error, ARRAY_COUNT(result->error));
+    if (xml) {
+        result->count = parse_feed_items(xml, result->titles, result->links, RSS_MAX_ITEMS);
+        if (result->count == 0 && !result->error[0]) {
+            wcscpy_s(result->error, ARRAY_COUNT(result->error), L"No news articles were found");
         }
-        free(xml);
-        if (!PostMessageW(request->hwnd, WM_APP_RSS_UPDATED, 0, (LPARAM)result)) {
-            free_rss_result(result);
-        }
+    }
+    free(xml);
+    if (!PostMessageW(request->hwnd, WM_APP_RSS_UPDATED, 0, (LPARAM)result)) {
+        free_rss_result(result);
     }
     free(request->url);
     free(request);
@@ -818,10 +827,36 @@ static void free_rss_states(AppState *app) {
     app->rss_feed_capacity = 0;
 }
 
+static bool rss_state_is_referenced(const AppState *app, const RssState *rss) {
+    int i;
+    for (i = 0; i < app->entries.count; ++i) {
+        const wchar_t *url = app->entries.items[i].rss_url;
+        if (url && url[0] && wcscmp(url, rss->url) == 0) return true;
+    }
+    return false;
+}
+
+static void prune_rss_states(AppState *app) {
+    int i = 0;
+    while (i < app->rss_feed_count) {
+        if (rss_state_is_referenced(app, &app->rss_feeds[i])) {
+            i++;
+            continue;
+        }
+        free_rss_state(&app->rss_feeds[i]);
+        app->rss_feed_count--;
+        if (i < app->rss_feed_count) {
+            memmove(&app->rss_feeds[i], &app->rss_feeds[i + 1],
+                    (size_t)(app->rss_feed_count - i) * sizeof(RssState));
+        }
+        memset(&app->rss_feeds[app->rss_feed_count], 0, sizeof(RssState));
+    }
+}
+
 static void initialize_rss_states(AppState *app) {
     int i;
     if (!app) return;
-    free_rss_states(app);
+    prune_rss_states(app);
     for (i = 0; i < app->entries.count; ++i) {
         const wchar_t *url = app->entries.items[i].rss_url;
         RssState *rss;
@@ -844,13 +879,21 @@ static void initialize_rss_states(AppState *app) {
 
 static void start_rss_fetch(AppState *app, RssState *rss) {
     RssFetchRequest *request;
+    RssFetchResult *result;
     HANDLE thread;
     if (!app || !app->hwnd || !rss || !rss->url || rss->fetching) return;
     request = (RssFetchRequest *)calloc(1, sizeof(RssFetchRequest));
     if (!request) return;
+    result = (RssFetchResult *)calloc(1, sizeof(RssFetchResult));
+    if (!result) {
+        free(request);
+        return;
+    }
     request->hwnd = app->hwnd;
+    request->result = result;
     request->url = wcsdup_local(rss->url);
     if (!request->url) {
+        free(result);
         free(request);
         return;
     }
@@ -860,6 +903,7 @@ static void start_rss_fetch(AppState *app, RssState *rss) {
     if (!thread) {
         rss->fetching = false;
         wcscpy_s(rss->status, ARRAY_COUNT(rss->status), L"Unable to start the news update");
+        free(result);
         free(request->url);
         free(request);
         return;
@@ -870,7 +914,11 @@ static void start_rss_fetch(AppState *app, RssState *rss) {
 static void start_all_rss_fetches(AppState *app) {
     int i;
     if (!app) return;
-    for (i = 0; i < app->rss_feed_count; ++i) start_rss_fetch(app, &app->rss_feeds[i]);
+    for (i = 0; i < app->rss_feed_count; ++i) {
+        if (app->rss_feeds[i].count == 0 && !app->rss_feeds[i].fetching) {
+            start_rss_fetch(app, &app->rss_feeds[i]);
+        }
+    }
 }
 
 static void free_website_result(WebsiteResult *result) {
@@ -938,19 +986,14 @@ cleanup:
 
 static DWORD WINAPI website_fetch_thread_proc(LPVOID parameter) {
     WebsiteRequest *request = (WebsiteRequest *)parameter;
-    WebsiteResult *result = (WebsiteResult *)calloc(1, sizeof(WebsiteResult));
-    if (result) {
-        result->url = wcsdup_local(request->url);
-        if (result->url) {
-            result->online = probe_website(request->url, &result->status_code,
-                                           &result->response_ms, result->error,
-                                           ARRAY_COUNT(result->error));
-            if (!PostMessageW(request->hwnd, WM_APP_WEBSITE_UPDATED, 0, (LPARAM)result)) {
-                free_website_result(result);
-            }
-        } else {
-            free_website_result(result);
-        }
+    WebsiteResult *result = request->result;
+    result->url = request->url;
+    request->url = NULL;
+    result->online = probe_website(result->url, &result->status_code,
+                                   &result->response_ms, result->error,
+                                   ARRAY_COUNT(result->error));
+    if (!PostMessageW(request->hwnd, WM_APP_WEBSITE_UPDATED, 0, (LPARAM)result)) {
+        free_website_result(result);
     }
     free(request->url);
     free(request);
@@ -984,13 +1027,21 @@ static WebsiteState *find_website_state(AppState *app, const wchar_t *url, bool 
 
 static void start_website_fetch(AppState *app, WebsiteState *website) {
     WebsiteRequest *request;
+    WebsiteResult *result;
     HANDLE thread;
     if (!app || !app->hwnd || !website || !website->url || website->fetching) return;
     request = (WebsiteRequest *)calloc(1, sizeof(WebsiteRequest));
     if (!request) return;
+    result = (WebsiteResult *)calloc(1, sizeof(WebsiteResult));
+    if (!result) {
+        free(request);
+        return;
+    }
     request->hwnd = app->hwnd;
+    request->result = result;
     request->url = wcsdup_local(website->url);
     if (!request->url) {
+        free(result);
         free(request);
         return;
     }
@@ -999,6 +1050,7 @@ static void start_website_fetch(AppState *app, WebsiteState *website) {
     if (!thread) {
         website->fetching = false;
         wcscpy_s(website->status, ARRAY_COUNT(website->status), L"Unable to start website check");
+        free(result);
         free(request->url);
         free(request);
         return;
@@ -1015,6 +1067,33 @@ static void start_all_website_fetches(AppState *app) {
             WebsiteState *state = find_website_state(app, entry->command, true);
             if (state && !state->checked && !state->fetching) start_website_fetch(app, state);
         }
+    }
+}
+
+static bool website_state_is_referenced(const AppState *app, const WebsiteState *website) {
+    int i;
+    for (i = 0; i < app->entries.count; ++i) {
+        const Entry *entry = &app->entries.items[i];
+        if (entry_is_website(entry) && entry->command &&
+            _wcsicmp(entry->command, website->url) == 0) return true;
+    }
+    return false;
+}
+
+static void prune_website_states(AppState *app) {
+    int i = 0;
+    while (i < app->website_count) {
+        if (website_state_is_referenced(app, &app->websites[i])) {
+            i++;
+            continue;
+        }
+        free(app->websites[i].url);
+        app->website_count--;
+        if (i < app->website_count) {
+            memmove(&app->websites[i], &app->websites[i + 1],
+                    (size_t)(app->website_count - i) * sizeof(WebsiteState));
+        }
+        memset(&app->websites[app->website_count], 0, sizeof(WebsiteState));
     }
 }
 
@@ -1156,6 +1235,36 @@ static void sample_process_state(AppState *app, ProcessState *state) {
 static void sample_process_states(AppState *app) {
     int i;
     if (!app) return;
+    {
+        int state_index = 0;
+        while (state_index < app->process_count) {
+            bool referenced = false;
+            int entry_index;
+            for (entry_index = 0; entry_index < app->entries.count; ++entry_index) {
+                const Entry *entry = &app->entries.items[entry_index];
+                wchar_t name[MAX_PATH];
+                if (!entry->card_type ||
+                    (_wcsicmp(entry->card_type, L"process") != 0 &&
+                     _wcsicmp(entry->card_type, L"toggle-process") != 0)) continue;
+                process_target_name(entry->command, name, ARRAY_COUNT(name));
+                if (_wcsicmp(name, app->processes[state_index].target) == 0) {
+                    referenced = true;
+                    break;
+                }
+            }
+            if (referenced) {
+                state_index++;
+                continue;
+            }
+            free(app->processes[state_index].target);
+            app->process_count--;
+            if (state_index < app->process_count) {
+                memmove(&app->processes[state_index], &app->processes[state_index + 1],
+                        (size_t)(app->process_count - state_index) * sizeof(ProcessState));
+            }
+            memset(&app->processes[app->process_count], 0, sizeof(ProcessState));
+        }
+    }
     for (i = 0; i < app->entries.count; ++i) {
         const Entry *entry = &app->entries.items[i];
         if (entry->card_type && (_wcsicmp(entry->card_type, L"process") == 0 ||
@@ -1407,20 +1516,18 @@ static void run_event_check(LiveCardResult *result) {
 
 static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
     LiveCardRequest *request = (LiveCardRequest *)parameter;
-    LiveCardResult *result = (LiveCardResult *)calloc(1, sizeof(LiveCardResult));
-    if (result) {
-        result->type = request->type;
-        result->target = request->target;
-        request->type = NULL;
-        request->target = NULL;
-        if (_wcsicmp(result->type, L"ping") == 0) run_ping_check(result);
-        else if (_wcsicmp(result->type, L"storage") == 0) run_storage_check(result);
-        else run_event_check(result);
-        if (!PostMessageW(request->hwnd, WM_APP_LIVE_CARD_UPDATED, 0, (LPARAM)result)) {
-            free(result->type);
-            free(result->target);
-            free(result);
-        }
+    LiveCardResult *result = request->result;
+    result->type = request->type;
+    result->target = request->target;
+    request->type = NULL;
+    request->target = NULL;
+    if (_wcsicmp(result->type, L"ping") == 0) run_ping_check(result);
+    else if (_wcsicmp(result->type, L"storage") == 0) run_storage_check(result);
+    else run_event_check(result);
+    if (!PostMessageW(request->hwnd, WM_APP_LIVE_CARD_UPDATED, 0, (LPARAM)result)) {
+        free(result->type);
+        free(result->target);
+        free(result);
     }
     free(request->type);
     free(request->target);
@@ -1430,14 +1537,22 @@ static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
 
 static void start_live_card_fetch(AppState *app, LiveCardState *state) {
     LiveCardRequest *request;
+    LiveCardResult *result;
     HANDLE thread;
     if (!app || !app->hwnd || !state || state->fetching) return;
     request = (LiveCardRequest *)calloc(1, sizeof(LiveCardRequest));
     if (!request) return;
+    result = (LiveCardResult *)calloc(1, sizeof(LiveCardResult));
+    if (!result) {
+        free(request);
+        return;
+    }
     request->hwnd = app->hwnd;
+    request->result = result;
     request->type = wcsdup_local(state->type);
     request->target = wcsdup_local(state->target);
     if (!request->type || !request->target) {
+        free(result);
         free(request->type);
         free(request->target);
         free(request);
@@ -1447,6 +1562,7 @@ static void start_live_card_fetch(AppState *app, LiveCardState *state) {
     thread = CreateThread(NULL, 0, live_card_thread_proc, request, 0, NULL);
     if (!thread) {
         state->fetching = false;
+        free(result);
         free(request->type);
         free(request->target);
         free(request);
@@ -2247,6 +2363,82 @@ static bool load_entries(AppState *app, const wchar_t *config_path) {
 
 static bool save_app_config(const AppState *app) {
     return save_config_to_file(app->config_path, &app->entries, &app->colors);
+}
+
+static void reconcile_background_states(AppState *app) {
+    initialize_rss_states(app);
+    start_all_rss_fetches(app);
+    prune_website_states(app);
+    start_all_website_fetches(app);
+    sample_process_states(app);
+    sample_live_card_states(app);
+}
+
+static void discard_entry_transaction(EntryTransaction *backup) {
+    int i;
+    free_entries(&backup->entries);
+    for (i = 0; i < backup->category_count; ++i) free(backup->categories[i].name);
+    free(backup->categories);
+    memset(backup, 0, sizeof(*backup));
+}
+
+static bool begin_entry_transaction(AppState *app, EntryTransaction *backup) {
+    int i;
+    if (!entry_list_clone(&backup->entries, &app->entries)) goto failed;
+    if (app->category_count > 0) {
+        backup->categories = (CategoryVisual *)calloc((size_t)app->category_count,
+                                                       sizeof(CategoryVisual));
+        if (!backup->categories) goto failed;
+    }
+    for (i = 0; i < app->category_count; ++i) {
+        backup->categories[i] = app->categories[i];
+        backup->categories[i].name = wcsdup_local(app->categories[i].name);
+        if (!backup->categories[i].name) goto failed;
+        backup->category_count++;
+    }
+    return true;
+
+failed:
+    discard_entry_transaction(backup);
+    show_error_box(L"LaunchBox Error", L"Out of memory while preparing the change.");
+    return false;
+}
+
+static void rollback_entry_transaction(AppState *app, EntryTransaction *backup) {
+    free_entries(&app->entries);
+    app->entries = backup->entries;
+    memset(&backup->entries, 0, sizeof(backup->entries));
+    free_categories(app);
+    app->categories = backup->categories;
+    app->category_count = backup->category_count;
+    backup->categories = NULL;
+    backup->category_count = 0;
+    app->hover_category = -1;
+    app->pressed_category = -1;
+    app->category_dragging = false;
+    refresh_category_combo(app);
+    reconcile_background_states(app);
+    recalc_layout(app, app->form_w, app->form_h);
+    InvalidateRect(app->hwnd, NULL, FALSE);
+}
+
+static bool commit_entry_transaction(AppState *app, EntryTransaction *backup) {
+    bool categories_ok = sync_categories(app);
+    bool save_ok = categories_ok && save_app_config(app);
+    if (!categories_ok) {
+        show_error_box(L"LaunchBox Error", L"Failed to update categories. The change was rolled back.");
+    } else if (!save_ok) {
+        show_error_box(L"LaunchBox Error", L"Failed to save the config file. The change was rolled back.");
+    }
+    if (!categories_ok || !save_ok) {
+        rollback_entry_transaction(app, backup);
+        return false;
+    }
+    discard_entry_transaction(backup);
+    reconcile_background_states(app);
+    recalc_layout(app, app->form_w, app->form_h);
+    InvalidateRect(app->hwnd, NULL, FALSE);
+    return true;
 }
 
 static bool write_all_bytes(HANDLE file, const void *data, size_t size) {
@@ -4139,18 +4331,57 @@ static int running_find(const AppState *app, const wchar_t *title, const wchar_t
 }
 
 static void running_add(AppState *app, const wchar_t *title, const wchar_t *category) {
-    if (running_find(app, title, category) >= 0) return;
-    if (app->running_count >= (int)ARRAY_COUNT(app->running)) return;
-    wcscpy_s(app->running[app->running_count].title, ARRAY_COUNT(app->running[0].title), title);
-    wcscpy_s(app->running[app->running_count].category, ARRAY_COUNT(app->running[0].category), category);
+    int existing = running_find(app, title, category);
+    RunningMark *mark;
+    if (existing >= 0) {
+        app->running[existing].instances++;
+        return;
+    }
+    if (app->running_count == app->running_capacity) {
+        int capacity = app->running_capacity == 0 ? 8 : app->running_capacity * 2;
+        RunningMark *running = (RunningMark *)realloc(app->running,
+                                                       (size_t)capacity * sizeof(RunningMark));
+        if (!running) return;
+        app->running = running;
+        app->running_capacity = capacity;
+    }
+    mark = &app->running[app->running_count];
+    memset(mark, 0, sizeof(*mark));
+    mark->title = wcsdup_local(title);
+    mark->category = wcsdup_local(category);
+    if (!mark->title || !mark->category) {
+        free(mark->title);
+        free(mark->category);
+        memset(mark, 0, sizeof(*mark));
+        return;
+    }
+    mark->instances = 1;
     app->running_count++;
 }
 
 static void running_remove(AppState *app, const wchar_t *title, const wchar_t *category) {
     int i = running_find(app, title, category);
     if (i < 0) return;
+    if (app->running[i].instances > 1) {
+        app->running[i].instances--;
+        return;
+    }
+    free(app->running[i].title);
+    free(app->running[i].category);
     app->running[i] = app->running[app->running_count - 1];
     app->running_count--;
+}
+
+static void free_running_marks(AppState *app) {
+    int i;
+    for (i = 0; i < app->running_count; ++i) {
+        free(app->running[i].title);
+        free(app->running[i].category);
+    }
+    free(app->running);
+    app->running = NULL;
+    app->running_count = 0;
+    app->running_capacity = 0;
 }
 
 static bool entry_is_running(AppState *app, const Entry *entry) {
@@ -5118,6 +5349,11 @@ static void handle_dropped_files(AppState *app, HDROP hdrop) {
     UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, NULL, 0);
     UINT i;
     bool added_any = false;
+    EntryTransaction backup = {0};
+    if (!begin_entry_transaction(app, &backup)) {
+        DragFinish(hdrop);
+        return;
+    }
     for (i = 0; i < count; ++i) {
         wchar_t path[MAX_PATH];
         const wchar_t *ext;
@@ -5144,39 +5380,30 @@ static void handle_dropped_files(AppState *app, HDROP hdrop) {
         added_any = true;
     }
     DragFinish(hdrop);
-    if (!added_any) return;
-
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
+    if (!added_any) {
+        discard_entry_transaction(&backup);
         return;
     }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    recalc_layout(app, app->form_w, app->form_h);
-    InvalidateRect(app->hwnd, NULL, FALSE);
+    commit_entry_transaction(app, &backup);
 }
 
 static void move_entry_to_category(AppState *app, int entry_index, const wchar_t *category_name) {
     Entry *entry;
     wchar_t *new_category;
+    EntryTransaction backup = {0};
     if (!app || entry_index < 0 || entry_index >= app->entries.count) return;
     entry = &app->entries.items[entry_index];
     if (wcscmp(entry_category_name(entry), category_name) == 0) return;
 
     new_category = wcsdup_local(category_name);
     if (!new_category) return;
-    free(entry->category);
-    entry->category = new_category;
-
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
+    if (!begin_entry_transaction(app, &backup)) {
+        free(new_category);
         return;
     }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    recalc_layout(app, app->form_w, app->form_h);
+    free(entry->category);
+    entry->category = new_category;
+    commit_entry_transaction(app, &backup);
 }
 
 static void reorder_entry_within_category(AppState *app, int dragged_index, int target_index, bool insert_after) {
@@ -5186,6 +5413,7 @@ static void reorder_entry_within_category(AppState *app, int dragged_index, int 
     int insert_pos = -1;
     int next_order = 0;
     int i;
+    EntryTransaction backup = {0};
 
     if (!app || dragged_index < 0 || dragged_index >= app->entries.count) return;
     if (target_index < 0 || target_index >= app->entries.count || target_index == dragged_index) return;
@@ -5211,6 +5439,10 @@ static void reorder_entry_within_category(AppState *app, int dragged_index, int 
         }
     }
     if (insert_pos < 0) insert_pos = count;
+    if (!begin_entry_transaction(app, &backup)) {
+        free(order);
+        return;
+    }
     for (i = count; i > insert_pos; --i) order[i] = order[i - 1];
     order[insert_pos] = dragged_index;
     count++;
@@ -5220,11 +5452,7 @@ static void reorder_entry_within_category(AppState *app, int dragged_index, int 
         next_order += 10;
     }
     free(order);
-
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    recalc_layout(app, app->form_w, app->form_h);
+    commit_entry_transaction(app, &backup);
 }
 
 static void trim_wstr_inplace(wchar_t *text) {
@@ -5265,6 +5493,7 @@ static bool build_new_category_entry(const wchar_t *category, Entry *out_entry) 
 static void prompt_new_category(AppState *app) {
     wchar_t *name;
     Entry entry;
+    EntryTransaction backup = {0};
 
     if (!app) return;
     name = prompt_text_dialog(app->hwnd, &app->colors, L"New Category", L"Category name:", NULL);
@@ -5286,24 +5515,21 @@ static void prompt_new_category(AppState *app) {
         free(name);
         return;
     }
+    if (!begin_entry_transaction(app, &backup)) {
+        free_entry(&entry);
+        free(name);
+        return;
+    }
     if (!entry_list_append(&app->entries, &entry)) {
         free_entry(&entry);
+        discard_entry_transaction(&backup);
         show_error_box(L"LaunchBox Error", L"Out of memory while creating category.");
         free(name);
         return;
     }
-
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
-        free(name);
-        return;
+    if (commit_entry_transaction(app, &backup)) {
+        ensure_category_cards_visible(app, find_category_index(app, name));
     }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    recalc_layout(app, app->form_w, app->form_h);
-    ensure_category_cards_visible(app, find_category_index(app, name));
-    InvalidateRect(app->hwnd, NULL, FALSE);
     free(name);
 }
 
@@ -5321,21 +5547,10 @@ static bool reassign_category_entries(AppState *app, const wchar_t *from_name, c
     return true;
 }
 
-static bool persist_category_change(AppState *app) {
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
-        return false;
-    }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    recalc_layout(app, app->form_w, app->form_h);
-    return true;
-}
-
 static void delete_category(AppState *app, int category_index) {
     wchar_t message[MAX_PATH + 64];
     wchar_t name[128];
+    EntryTransaction backup = {0};
     if (!app || category_index < 0 || category_index >= app->category_count) return;
     if (_wcsicmp(app->categories[category_index].name, L"General") == 0) return;
 
@@ -5345,12 +5560,13 @@ static void delete_category(AppState *app, int category_index) {
         return;
     }
 
+    if (!begin_entry_transaction(app, &backup)) return;
     if (!reassign_category_entries(app, name, L"General")) {
         show_error_box(L"LaunchBox Error", L"Out of memory while deleting category.");
+        rollback_entry_transaction(app, &backup);
         return;
     }
-    if (!persist_category_change(app)) return;
-    InvalidateRect(app->hwnd, NULL, FALSE);
+    commit_entry_transaction(app, &backup);
 }
 
 static int find_category_index_ci(const AppState *app, const wchar_t *name) {
@@ -5368,6 +5584,7 @@ static void rename_category(AppState *app, int category_index) {
     int collide_index;
     bool had_color;
     COLORREF saved_color;
+    EntryTransaction backup = {0};
     if (!app || category_index < 0 || category_index >= app->category_count) return;
     wcsncpy_s(old_name, ARRAY_COUNT(old_name), app->categories[category_index].name, _TRUNCATE);
     had_color = app->categories[category_index].has_color;
@@ -5387,11 +5604,13 @@ static void rename_category(AppState *app, int category_index) {
               (collide_index >= 0) ? app->categories[collide_index].name : new_name, _TRUNCATE);
     free(new_name);
 
+    if (!begin_entry_transaction(app, &backup)) return;
     if (!reassign_category_entries(app, old_name, final_name)) {
         show_error_box(L"LaunchBox Error", L"Out of memory while renaming category.");
+        rollback_entry_transaction(app, &backup);
         return;
     }
-    if (!persist_category_change(app)) return;
+    if (!commit_entry_transaction(app, &backup)) return;
 
     /* sync_categories can't match the renamed category by its old name, so its
        custom color (if any) would otherwise be silently dropped; carry it over
@@ -5440,11 +5659,18 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *co
     bool is_file_script = entry->script_file && entry->script_file[0];
     wchar_t full_path[MAX_PATH];
     bool confirmed;
+    Entry original = {0};
+
+    if (!entry_clone(&original, entry)) {
+        show_error_box(L"LaunchBox Error", L"Out of memory while preparing the card editor.");
+        return false;
+    }
 
     if (is_file_script) {
         if (!resolve_script_file_path(app, entry->script_file, full_path, ARRAY_COUNT(full_path)) ||
             !read_script_file_lines(full_path, &entry->script_lines, &entry->script_count)) {
             show_error_box(L"LaunchBox Error", L"Failed to read script file for editing.");
+            free_entry(&original);
             return false;
         }
     }
@@ -5456,48 +5682,37 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *co
         int i;
         if (confirmed && !write_script_lines_to_file(full_path, entry->script_lines, entry->script_count, FILE_ATTRIBUTE_NORMAL)) {
             show_error_box(L"LaunchBox Error", L"Failed to save script file.");
+            confirmed = false;
         }
         for (i = 0; i < entry->script_count; ++i) free(entry->script_lines[i]);
         free(entry->script_lines);
         entry->script_lines = NULL;
         entry->script_count = 0;
     }
+    if (!confirmed) {
+        free_entry(entry);
+        *entry = original;
+    } else {
+        free_entry(&original);
+    }
     return confirmed;
 }
 
 static void edit_entry_at(AppState *app, int index) {
     const wchar_t **category_names;
-    wchar_t *previous_rss_url;
     bool confirmed;
+    EntryTransaction backup = {0};
     if (!app || index < 0 || index >= app->entries.count) return;
 
-    previous_rss_url = wcsdup_local(app->entries.items[index].rss_url);
+    if (!begin_entry_transaction(app, &backup)) return;
     category_names = collect_category_names(app);
     confirmed = edit_entry_via_dialog(app, &app->entries.items[index], category_names, app->category_count);
     free(category_names);
     if (!confirmed) {
-        free(previous_rss_url);
+        discard_entry_transaction(&backup);
         return;
     }
-
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
-        free(previous_rss_url);
-        return;
-    }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    if ((!previous_rss_url && app->entries.items[index].rss_url) ||
-        (previous_rss_url && !app->entries.items[index].rss_url) ||
-        (previous_rss_url && app->entries.items[index].rss_url &&
-         wcscmp(previous_rss_url, app->entries.items[index].rss_url) != 0)) {
-        initialize_rss_states(app);
-        start_all_rss_fetches(app);
-    }
-    free(previous_rss_url);
-    recalc_layout(app, app->form_w, app->form_h);
-    InvalidateRect(app->hwnd, NULL, FALSE);
+    commit_entry_transaction(app, &backup);
 }
 
 static void new_card_with_category(AppState *app, const wchar_t *category_name) {
@@ -5505,6 +5720,7 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
     Entry *added_entry;
     const wchar_t **category_names;
     bool confirmed;
+    EntryTransaction backup = {0};
     if (!app) return;
 
     memset(&entry, 0, sizeof(entry));
@@ -5530,26 +5746,20 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
         return;
     }
 
+    if (!begin_entry_transaction(app, &backup)) {
+        free_entry(&entry);
+        return;
+    }
     added_entry = entry_list_append(&app->entries, &entry);
     if (!added_entry) {
         free_entry(&entry);
+        discard_entry_transaction(&backup);
         show_error_box(L"LaunchBox Error", L"Out of memory while creating command.");
         return;
     }
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
-        return;
+    if (commit_entry_transaction(app, &backup)) {
+        ensure_category_cards_visible(app, find_category_index(app, added_entry->category));
     }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    if (added_entry->rss_url && added_entry->rss_url[0]) {
-        initialize_rss_states(app);
-        start_all_rss_fetches(app);
-    }
-    recalc_layout(app, app->form_w, app->form_h);
-    ensure_category_cards_visible(app, find_category_index(app, added_entry->category));
-    InvalidateRect(app->hwnd, NULL, FALSE);
 }
 
 static void new_card_in_category(AppState *app, int category_index) {
@@ -5563,6 +5773,7 @@ static void new_card_default(AppState *app) {
 
 static void delete_entry_at(AppState *app, int index) {
     wchar_t message[MAX_PATH + 64];
+    EntryTransaction backup = {0};
     if (!app || index < 0 || index >= app->entries.count) return;
 
     swprintf(message, ARRAY_COUNT(message), L"Remove \"%ls\" from LaunchBox?", app->entries.items[index].title);
@@ -5570,20 +5781,13 @@ static void delete_entry_at(AppState *app, int index) {
         return;
     }
 
+    if (!begin_entry_transaction(app, &backup)) return;
     entry_list_remove_at(&app->entries, index);
     app->hover_card = -1;
     app->pressed_card = -1;
     app->flash_card = -1;
 
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
-        return;
-    }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    recalc_layout(app, app->form_w, app->form_h);
-    InvalidateRect(app->hwnd, NULL, FALSE);
+    commit_entry_transaction(app, &backup);
 }
 
 static void duplicate_entry_at(AppState *app, int index) {
@@ -5591,6 +5795,7 @@ static void duplicate_entry_at(AppState *app, int index) {
     Entry *added_entry;
     const Entry *src;
     wchar_t title_copy[300];
+    EntryTransaction backup = {0};
 
     if (!app || index < 0 || index >= app->entries.count) return;
     src = &app->entries.items[index];
@@ -5609,22 +5814,20 @@ static void duplicate_entry_at(AppState *app, int index) {
         return;
     }
 
+    if (!begin_entry_transaction(app, &backup)) {
+        free_entry(&copy);
+        return;
+    }
     added_entry = entry_list_append(&app->entries, &copy);
     if (!added_entry) {
         free_entry(&copy);
+        discard_entry_transaction(&backup);
         show_error_box(L"LaunchBox Error", L"Out of memory while duplicating command.");
         return;
     }
-    if (!sync_categories(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to update categories.");
-        return;
+    if (commit_entry_transaction(app, &backup)) {
+        ensure_category_cards_visible(app, find_category_index(app, added_entry->category));
     }
-    if (!save_app_config(app)) {
-        show_error_box(L"LaunchBox Error", L"Failed to save config file.");
-    }
-    recalc_layout(app, app->form_w, app->form_h);
-    ensure_category_cards_visible(app, find_category_index(app, added_entry->category));
-    InvalidateRect(app->hwnd, NULL, FALSE);
 }
 
 static void show_category_context_menu(AppState *app, HWND hwnd, int category_index, int x, int y) {
@@ -6802,6 +7005,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 app->single_instance_mutex = NULL;
             }
             cleanup_fonts_brushes(app);
+            free_running_marks(app);
             free_icon_cache(app);
             free_rss_states(app);
             free_website_states(app);

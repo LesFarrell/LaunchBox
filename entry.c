@@ -104,6 +104,25 @@ bool entry_clone(Entry *dst, const Entry *src) {
     return true;
 }
 
+bool entry_list_clone(EntryList *dst, const EntryList *src) {
+    int i;
+    if (!dst || !src) return false;
+    memset(dst, 0, sizeof(*dst));
+    if (src->count <= 0) return true;
+    dst->items = (Entry *)calloc((size_t)src->count, sizeof(Entry));
+    if (!dst->items) return false;
+    dst->capacity = src->count;
+    for (i = 0; i < src->count; ++i) {
+        if (!entry_clone(&dst->items[i], &src->items[i])) {
+            dst->count = i;
+            free_entries(dst);
+            return false;
+        }
+        dst->count++;
+    }
+    return true;
+}
+
 Entry *entry_list_append(EntryList *list, Entry *entry) {
     Entry *appended;
     if (!list || !entry) return NULL;
