@@ -315,6 +315,8 @@ Toggle status refreshes automatically while LaunchBox is open.
 | Memory Monitor | `memory` | Not required; click opens Task Manager |
 | Disk Monitor | `disk` | Not required; click opens Resource Monitor |
 | Network Monitor | `network` | Not required; click opens Resource Monitor |
+| Ethernet Activity | `ethernet` | Not required; click opens Ethernet settings |
+| Wi-Fi Activity | `wifi-activity` | Not required; click opens Wi-Fi settings |
 | GPU Monitor | `gpu` | Not required; click opens Task Manager |
 | General Status | `status` | Not required; click opens Task Manager |
 | Website Monitor | `website` | Full HTTP or HTTPS URL |
@@ -323,7 +325,6 @@ Toggle status refreshes automatically while LaunchBox is open.
 | Battery Status | `battery` | Not required |
 | Wi-Fi Status | `wifi` | Not required |
 | Storage Free | `storage` | Drive or folder path |
-| Event Log Summary | `events` | Event channel such as `System` |
 | Sound Only | `sound` | No command; plays the configured activation WAV |
 
 Monitor and status cards refresh automatically. Clicking one either refreshes it or opens its associated Windows tool, depending on the type.
@@ -394,6 +395,36 @@ The card displays running or stopped state, the process PID, and rolling CPU and
 
 Click the card to refresh the ping immediately.
 
+### Ethernet activity
+
+```json
+{
+  "title": "Ethernet Activity",
+  "description": "Live wired network receive and send rates",
+  "category": "Network Status",
+  "sortOrder": 20,
+  "cardType": "ethernet",
+  "command": ""
+}
+```
+
+The card graphs receive and send throughput for connected hardware Ethernet adapters. Clicking it opens Ethernet settings.
+
+### Wi-Fi activity
+
+```json
+{
+  "title": "Wi-Fi Activity",
+  "description": "Live wireless network receive and send rates",
+  "category": "Network Status",
+  "sortOrder": 30,
+  "cardType": "wifi-activity",
+  "command": ""
+}
+```
+
+The card graphs receive and send throughput for connected hardware Wi-Fi adapters. Clicking it opens Wi-Fi settings. The separate `wifi` status card continues to show SSID, signal quality, and link speed.
+
 ### Storage monitor
 
 ```json
@@ -408,21 +439,6 @@ Click the card to refresh the ping immediately.
 ```
 
 Clicking the card opens the configured drive or folder.
-
-### Event log summary
-
-```json
-{
-  "title": "System Events",
-  "description": "Errors and warnings recorded during the last 24 hours",
-  "category": "System Status",
-  "sortOrder": 30,
-  "cardType": "events",
-  "command": "System"
-}
-```
-
-Use `Application` instead of `System` to monitor the Application event channel. Clicking the card opens Event Viewer.
 
 ### RSS news card
 

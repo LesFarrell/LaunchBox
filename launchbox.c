@@ -16,9 +16,9 @@
 #include <psapi.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <icmpapi.h>
 #include <wlanapi.h>
-#include <winevt.h>
 #include <mmsystem.h>
 #include "json.h"
 #include "palette.h"
@@ -50,7 +50,6 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "wlanapi.lib")
-#pragma comment(lib, "wevtapi.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "winmm.lib")
 
@@ -123,12 +122,24 @@ typedef struct {
 } RssFetchRequest;
 
 typedef struct {
+    bool connected;
+    bool sample_ready;
+    ULONGLONG previous_in;
+    ULONGLONG previous_out;
+    ULONGLONG previous_tick;
+} InterfaceActivityState;
+
+typedef struct {
     double cpu[MONITOR_HISTORY];
     double memory[MONITOR_HISTORY];
     double disk_read[MONITOR_HISTORY];
     double disk_write[MONITOR_HISTORY];
     double network_down[MONITOR_HISTORY];
     double network_up[MONITOR_HISTORY];
+    double ethernet_down[MONITOR_HISTORY];
+    double ethernet_up[MONITOR_HISTORY];
+    double wifi_down[MONITOR_HISTORY];
+    double wifi_up[MONITOR_HISTORY];
     double gpu[MONITOR_HISTORY];
     int count;
     ULONGLONG previous_idle;
@@ -148,6 +159,8 @@ typedef struct {
     PDH_HCOUNTER gpu_memory_counter;
     bool disk_ready;
     bool network_ready;
+    InterfaceActivityState ethernet_activity;
+    InterfaceActivityState wifi_activity;
     bool gpu_ready;
     bool gpu_memory_ready;
     ULONGLONG gpu_memory_used;
@@ -369,6 +382,7 @@ typedef struct {
     FooterButton btn_reload;
     HFONT font_title;
     HFONT font_small;
+    HFONT font_admin_badge;
     HFONT font_card_title;
     HFONT font_category;
     HFONT font_mono;
@@ -569,7 +583,9 @@ static bool pdh_array_max(PDH_HCOUNTER counter, double *value) {
 
 static void monitor_push(MonitorState *monitor, double cpu, double memory,
                          double disk_read, double disk_write,
-                         double network_down, double network_up, double gpu) {
+                         double network_down, double network_up,
+                         double ethernet_down, double ethernet_up,
+                         double wifi_down, double wifi_up, double gpu) {
     int index;
     if (monitor->count == MONITOR_HISTORY) {
         memmove(monitor->cpu, monitor->cpu + 1, sizeof(monitor->cpu) - sizeof(monitor->cpu[0]));
@@ -578,6 +594,10 @@ static void monitor_push(MonitorState *monitor, double cpu, double memory,
         memmove(monitor->disk_write, monitor->disk_write + 1, sizeof(monitor->disk_write) - sizeof(monitor->disk_write[0]));
         memmove(monitor->network_down, monitor->network_down + 1, sizeof(monitor->network_down) - sizeof(monitor->network_down[0]));
         memmove(monitor->network_up, monitor->network_up + 1, sizeof(monitor->network_up) - sizeof(monitor->network_up[0]));
+        memmove(monitor->ethernet_down, monitor->ethernet_down + 1, sizeof(monitor->ethernet_down) - sizeof(monitor->ethernet_down[0]));
+        memmove(monitor->ethernet_up, monitor->ethernet_up + 1, sizeof(monitor->ethernet_up) - sizeof(monitor->ethernet_up[0]));
+        memmove(monitor->wifi_down, monitor->wifi_down + 1, sizeof(monitor->wifi_down) - sizeof(monitor->wifi_down[0]));
+        memmove(monitor->wifi_up, monitor->wifi_up + 1, sizeof(monitor->wifi_up) - sizeof(monitor->wifi_up[0]));
         memmove(monitor->gpu, monitor->gpu + 1, sizeof(monitor->gpu) - sizeof(monitor->gpu[0]));
         index = MONITOR_HISTORY - 1;
     } else {
@@ -589,7 +609,50 @@ static void monitor_push(MonitorState *monitor, double cpu, double memory,
     monitor->disk_write[index] = disk_write;
     monitor->network_down[index] = network_down;
     monitor->network_up[index] = network_up;
+    monitor->ethernet_down[index] = ethernet_down;
+    monitor->ethernet_up[index] = ethernet_up;
+    monitor->wifi_down[index] = wifi_down;
+    monitor->wifi_up[index] = wifi_up;
     monitor->gpu[index] = gpu;
+}
+
+static void sample_interface_activity(InterfaceActivityState *activity, ULONG interface_type,
+                                      double *down, double *up) {
+    PMIB_IF_TABLE2 table = NULL;
+    ULONGLONG received = 0;
+    ULONGLONG sent = 0;
+    ULONGLONG tick = GetTickCount64();
+    ULONG i;
+    bool connected = false;
+    *down = 0.0;
+    *up = 0.0;
+    if (GetIfTable2(&table) != NO_ERROR) {
+        activity->connected = false;
+        activity->sample_ready = false;
+        return;
+    }
+    for (i = 0; i < table->NumEntries; ++i) {
+        const MIB_IF_ROW2 *row = &table->Table[i];
+        if (row->Type != interface_type ||
+            row->OperStatus != IfOperStatusUp ||
+            row->MediaConnectState != MediaConnectStateConnected ||
+            !row->InterfaceAndOperStatusFlags.HardwareInterface) continue;
+        connected = true;
+        received += row->InOctets;
+        sent += row->OutOctets;
+    }
+    FreeMibTable(table);
+    activity->connected = connected;
+    if (connected && activity->sample_ready && tick > activity->previous_tick &&
+        received >= activity->previous_in && sent >= activity->previous_out) {
+        double seconds = (tick - activity->previous_tick) / 1000.0;
+        *down = (received - activity->previous_in) / seconds;
+        *up = (sent - activity->previous_out) / seconds;
+    }
+    activity->previous_in = received;
+    activity->previous_out = sent;
+    activity->previous_tick = tick;
+    activity->sample_ready = connected;
 }
 
 static void sample_monitor_state(AppState *app) {
@@ -607,6 +670,10 @@ static void sample_monitor_state(AppState *app) {
     double disk_write = 0.0;
     double network_down = 0.0;
     double network_up = 0.0;
+    double ethernet_down = 0.0;
+    double ethernet_up = 0.0;
+    double wifi_down = 0.0;
+    double wifi_up = 0.0;
     double gpu = 0.0;
     double gpu_memory = 0.0;
 
@@ -655,7 +722,13 @@ static void sample_monitor_state(AppState *app) {
         if (gpu > 100.0) gpu = 100.0;
     }
 
-    monitor_push(monitor, cpu, memory_percent, disk_read, disk_write, network_down, network_up, gpu);
+    sample_interface_activity(&monitor->ethernet_activity, IF_TYPE_ETHERNET_CSMACD,
+                              &ethernet_down, &ethernet_up);
+    sample_interface_activity(&monitor->wifi_activity, IF_TYPE_IEEE80211,
+                              &wifi_down, &wifi_up);
+
+    monitor_push(monitor, cpu, memory_percent, disk_read, disk_write, network_down, network_up,
+                 ethernet_down, ethernet_up, wifi_down, wifi_up, gpu);
 }
 
 static void initialize_monitor_state(AppState *app) {
@@ -1424,28 +1497,6 @@ static void run_storage_check(LiveCardResult *result) {
                path, total.QuadPart / (1024.0 * 1024.0 * 1024.0));
 }
 
-static DWORD count_event_query(const wchar_t *channel, const wchar_t *query, bool *ok) {
-    EVT_HANDLE results[64];
-    EVT_HANDLE query_handle;
-    DWORD count = 0;
-    DWORD returned = 0;
-    DWORD i;
-    *ok = false;
-    query_handle = EvtQuery(NULL, channel, query, EvtQueryChannelPath | EvtQueryForwardDirection);
-    if (!query_handle) return 0;
-    while (count < 10000) {
-        if (!EvtNext(query_handle, (DWORD)ARRAY_COUNT(results), results, 0, 0, &returned)) {
-            if (GetLastError() == ERROR_NO_MORE_ITEMS) *ok = true;
-            break;
-        }
-        for (i = 0; i < returned; ++i) EvtClose(results[i]);
-        count += returned;
-    }
-    if (count >= 10000) *ok = true;
-    EvtClose(query_handle);
-    return count;
-}
-
 static void run_ping_check(LiveCardResult *result) {
     WSADATA wsa;
     ADDRINFOW hints;
@@ -1492,28 +1543,6 @@ failed:
     swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"Could not resolve or ping %ls", target);
 }
 
-static void run_event_check(LiveCardResult *result) {
-    static const wchar_t error_query[] =
-        L"*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 86400000]]]";
-    static const wchar_t warning_query[] =
-        L"*[System[Level=3 and TimeCreated[timediff(@SystemTime) <= 86400000]]]";
-    const wchar_t *channel = result->target[0] ? result->target : L"System";
-    bool errors_ok = false;
-    bool warnings_ok = false;
-    DWORD errors = count_event_query(channel, error_query, &errors_ok);
-    DWORD warnings = count_event_query(channel, warning_query, &warnings_ok);
-    result->ok = errors_ok && warnings_ok;
-    if (!result->ok) {
-        wcscpy_s(result->value, ARRAY_COUNT(result->value), L"Event log unavailable");
-        swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"Could not query the %ls log", channel);
-        return;
-    }
-    swprintf_s(result->value, ARRAY_COUNT(result->value), L"%lu error%ls  \x00B7  %lu warning%ls",
-               (unsigned long)errors, errors == 1 ? L"" : L"s",
-               (unsigned long)warnings, warnings == 1 ? L"" : L"s");
-    swprintf_s(result->detail, ARRAY_COUNT(result->detail), L"%ls log  \x00B7  last 24 hours", channel);
-}
-
 static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
     LiveCardRequest *request = (LiveCardRequest *)parameter;
     LiveCardResult *result = request->result;
@@ -1522,8 +1551,7 @@ static DWORD WINAPI live_card_thread_proc(LPVOID parameter) {
     request->type = NULL;
     request->target = NULL;
     if (_wcsicmp(result->type, L"ping") == 0) run_ping_check(result);
-    else if (_wcsicmp(result->type, L"storage") == 0) run_storage_check(result);
-    else run_event_check(result);
+    else run_storage_check(result);
     if (!PostMessageW(request->hwnd, WM_APP_LIVE_CARD_UPDATED, 0, (LPARAM)result)) {
         free(result->type);
         free(result->target);
@@ -1613,8 +1641,7 @@ static void sample_live_card_states(AppState *app) {
     }
     for (i = 0; i < app->live_card_count; ++i) {
         LiveCardState *state = &app->live_cards[i];
-        if (_wcsicmp(state->type, L"ping") == 0 || _wcsicmp(state->type, L"events") == 0 ||
-            _wcsicmp(state->type, L"storage") == 0) {
+        if (_wcsicmp(state->type, L"ping") == 0 || _wcsicmp(state->type, L"storage") == 0) {
             if (!state->fetching && (!state->ready || state->cycles_since_refresh >= 30)) {
                 state->cycles_since_refresh = 0;
                 start_live_card_fetch(app, state);
@@ -1733,6 +1760,8 @@ static int measure_line_height(HDC hdc, HFONT font) {
 
 static const wchar_t *monitor_launch_target(const Entry *entry) {
     if (!entry_is_monitor(entry)) return NULL;
+    if (_wcsicmp(entry->card_type, L"ethernet") == 0) return L"ms-settings:network-ethernet";
+    if (_wcsicmp(entry->card_type, L"wifi-activity") == 0) return L"ms-settings:network-wifi";
     if (_wcsicmp(entry->card_type, L"cpu") == 0 ||
         _wcsicmp(entry->card_type, L"gpu") == 0 ||
         _wcsicmp(entry->card_type, L"memory") == 0 ||
@@ -3295,6 +3324,32 @@ static void draw_monitor_content(HDC hdc, const AppState *app, const Entry *entr
         wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Resource Monitor");
         first = monitor->network_down;
         second = monitor->network_up;
+    } else if (_wcsicmp(entry->card_type, L"ethernet") == 0) {
+        if (!monitor->ethernet_activity.connected) {
+            wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Ethernet disconnected");
+        } else {
+            format_rate(monitor->count > 0 ? monitor->ethernet_down[latest] : 0.0,
+                        first_rate, ARRAY_COUNT(first_rate));
+            format_rate(monitor->count > 0 ? monitor->ethernet_up[latest] : 0.0,
+                        second_rate, ARRAY_COUNT(second_rate));
+            swprintf(value_text, ARRAY_COUNT(value_text), L"Down %ls  |  Up %ls", first_rate, second_rate);
+        }
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Ethernet settings");
+        first = monitor->ethernet_down;
+        second = monitor->ethernet_up;
+    } else if (_wcsicmp(entry->card_type, L"wifi-activity") == 0) {
+        if (!monitor->wifi_activity.connected) {
+            wcscpy_s(value_text, ARRAY_COUNT(value_text), L"Wi-Fi disconnected");
+        } else {
+            format_rate(monitor->count > 0 ? monitor->wifi_down[latest] : 0.0,
+                        first_rate, ARRAY_COUNT(first_rate));
+            format_rate(monitor->count > 0 ? monitor->wifi_up[latest] : 0.0,
+                        second_rate, ARRAY_COUNT(second_rate));
+            swprintf(value_text, ARRAY_COUNT(value_text), L"Down %ls  |  Up %ls", first_rate, second_rate);
+        }
+        wcscpy_s(footer_text, ARRAY_COUNT(footer_text), L"\x25B6 Click to open Wi-Fi settings");
+        first = monitor->wifi_down;
+        second = monitor->wifi_up;
     } else if (_wcsicmp(entry->card_type, L"gpu") == 0) {
         double current = monitor->count > 0 ? monitor->gpu[latest] : 0.0;
         double memory_gb = monitor->gpu_memory_used / (1024.0 * 1024.0 * 1024.0);
@@ -3347,7 +3402,6 @@ static void draw_live_card_content(HDC hdc, AppState *app, const Entry *entry,
     if (_wcsicmp(entry->card_type, L"battery") == 0) footer = L"\x25B6 Click to open battery settings";
     else if (_wcsicmp(entry->card_type, L"wifi") == 0) footer = L"\x25B6 Click to open Wi-Fi settings";
     else if (_wcsicmp(entry->card_type, L"storage") == 0) footer = L"\x25B6 Click to open this location";
-    else if (_wcsicmp(entry->card_type, L"events") == 0) footer = L"\x25B6 Click to open Event Viewer";
     draw_text_line(hdc, value, value_rect, app->font_card_title,
                    ghosted ? app->colors.muted_text : value_color,
                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -3741,7 +3795,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             };
             FillRect(memdc, &badge_rect, app->brush_admin_bg);
             FrameRect(memdc, &badge_rect, app->brush_admin_border);
-            draw_text_line(memdc, L"ADMIN", badge_text, app->font_small, app->colors.admin_badge_text,
+            draw_text_line(memdc, L"ADMIN", badge_text, app->font_admin_badge, app->colors.admin_badge_text,
                            DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             title_right = badge_rect.left - 8;
         }
@@ -4270,6 +4324,7 @@ static void collapse_all_categories(AppState *app) {
 static void cleanup_fonts_brushes(AppState *app) {
     DeleteObject(app->font_title);
     DeleteObject(app->font_small);
+    DeleteObject(app->font_admin_badge);
     DeleteObject(app->font_card_title);
     DeleteObject(app->font_category);
     DeleteObject(app->font_mono);
@@ -4289,6 +4344,9 @@ static void init_fonts_brushes(AppState *app) {
     app->font_small = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                   DEFAULT_PITCH, L"Segoe UI");
+    app->font_admin_badge = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                        DEFAULT_PITCH, L"Segoe UI");
     app->font_card_title = CreateFontW(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                        DEFAULT_PITCH, L"Segoe UI");
@@ -6103,8 +6161,6 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
         } else if (_wcsicmp(entry->card_type, L"storage") == 0) {
             result = ShellExecuteW(hwnd, L"open", entry->command && entry->command[0] ? entry->command : L"C:\\",
                                    NULL, NULL, SW_SHOWNORMAL);
-        } else if (_wcsicmp(entry->card_type, L"events") == 0) {
-            result = ShellExecuteW(hwnd, L"open", L"eventvwr.msc", NULL, NULL, SW_SHOWNORMAL);
         }
         play_card_result_sound(entry, (INT_PTR)result > 32);
         if ((INT_PTR)result <= 32) {

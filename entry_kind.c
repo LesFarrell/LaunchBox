@@ -10,8 +10,7 @@ bool card_type_is_live(const wchar_t *card_type) {
     return card_type && (_wcsicmp(card_type, L"ping") == 0 ||
                          _wcsicmp(card_type, L"battery") == 0 ||
                          _wcsicmp(card_type, L"wifi") == 0 ||
-                         _wcsicmp(card_type, L"storage") == 0 ||
-                         _wcsicmp(card_type, L"events") == 0);
+                         _wcsicmp(card_type, L"storage") == 0);
 }
 
 bool entry_is_monitor(const Entry *entry) {
@@ -20,6 +19,8 @@ bool entry_is_monitor(const Entry *entry) {
            _wcsicmp(entry->card_type, L"memory") == 0 ||
            _wcsicmp(entry->card_type, L"disk") == 0 ||
            _wcsicmp(entry->card_type, L"network") == 0 ||
+           _wcsicmp(entry->card_type, L"ethernet") == 0 ||
+           _wcsicmp(entry->card_type, L"wifi-activity") == 0 ||
            _wcsicmp(entry->card_type, L"gpu") == 0 ||
            _wcsicmp(entry->card_type, L"status") == 0;
 }

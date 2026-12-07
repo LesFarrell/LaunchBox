@@ -1022,6 +1022,8 @@ static const CardTypeOption g_card_types[] = {
     { L"Memory Monitor", L"memory" },
     { L"Disk Monitor", L"disk" },
     { L"Network Monitor", L"network" },
+    { L"Ethernet Activity", L"ethernet" },
+    { L"Wi-Fi Activity", L"wifi-activity" },
     { L"Website Monitor", L"website" },
     { L"Application Monitor", L"process" },
     { L"General Status", L"status" },
@@ -1030,7 +1032,6 @@ static const CardTypeOption g_card_types[] = {
     { L"Battery Status", L"battery" },
     { L"Wi-Fi Status", L"wifi" },
     { L"Storage Free", L"storage" },
-    { L"Event Log Summary", L"events" },
     { L"Prompt Action", L"prompt" },
     { L"Split Action", L"split" },
     { L"Application Toggle", L"toggle-process" },
@@ -1091,9 +1092,10 @@ static void entry_form_update_type_help(EntryFormState *fs) {
     } else if (_wcsicmp(type, L"storage") == 0) {
         command_label = L"Drive or path:";
         help = L"Displays free and used capacity. Click opens the configured location.";
-    } else if (_wcsicmp(type, L"events") == 0) {
-        command_label = L"Event channel:";
-        help = L"Shows errors and warnings from the last 24 hours; for example, System or Application.";
+    } else if (_wcsicmp(type, L"ethernet") == 0) {
+        help = L"Displays receive and send activity for connected hardware Ethernet adapters. Click opens Ethernet settings.";
+    } else if (_wcsicmp(type, L"wifi-activity") == 0) {
+        help = L"Displays receive and send activity for connected hardware Wi-Fi adapters. Click opens Wi-Fi settings.";
     } else if (_wcsicmp(type, L"gpu") == 0) {
         help = L"Displays GPU activity and dedicated memory usage. Click opens Task Manager.";
     } else if (_wcsicmp(type, L"battery") == 0) {

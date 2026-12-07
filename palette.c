@@ -7,7 +7,7 @@ void palette_init(Palette *palette) {
     palette->card_hover_background = RGB(0x1E, 0x3A, 0x5F);
     palette->primary_accent = RGB(0x3B, 0x82, 0xF6);
     palette->hover_accent = RGB(0x60, 0xA5, 0xFA);
-    palette->admin_badge_background = RGB(0x4A, 0x1F, 0x24);
+    palette->admin_badge_background = RGB(0xE6, 0x3F, 0x31);
     palette->admin_badge_text = RGB(0xB9, 0x9A, 0x55);
     palette->admin_badge_border = RGB(0x63, 0x2C, 0x32);
     palette->primary_text = RGB(0xE5, 0xE7, 0xEB);
