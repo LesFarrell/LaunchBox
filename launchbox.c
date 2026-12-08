@@ -74,6 +74,8 @@
 #define MONITOR_SAMPLE_MS 1000
 #define MONITOR_HISTORY 60
 #define WEBSITE_REFRESH_CYCLES 2
+#define PING_REFRESH_CYCLES 60
+#define STORAGE_REFRESH_CYCLES 30
 #define DRAG_SCROLL_TIMER_ID 4
 #define DRAG_SCROLL_MS 30
 #define DRAG_SCROLL_EDGE 48
@@ -104,6 +106,7 @@ typedef struct {
     int current;
     int cycles_since_refresh;
     bool fetching;
+    ULONGLONG request_generation;
     wchar_t status[160];
 } RssState;
 
@@ -112,6 +115,7 @@ typedef struct {
     wchar_t *titles[RSS_MAX_ITEMS];
     wchar_t *links[RSS_MAX_ITEMS];
     int count;
+    ULONGLONG request_generation;
     wchar_t error[160];
 } RssFetchResult;
 
@@ -174,6 +178,7 @@ typedef struct {
     DWORD status_code;
     ULONGLONG response_ms;
     int cycles_since_refresh;
+    ULONGLONG request_generation;
     wchar_t status[160];
 } WebsiteState;
 
@@ -182,6 +187,7 @@ typedef struct {
     bool online;
     DWORD status_code;
     ULONGLONG response_ms;
+    ULONGLONG request_generation;
     wchar_t error[160];
 } WebsiteResult;
 
@@ -213,6 +219,7 @@ typedef struct {
     bool ok;
     bool fetching;
     int cycles_since_refresh;
+    ULONGLONG request_generation;
     wchar_t value[192];
     wchar_t detail[256];
 } LiveCardState;
@@ -221,6 +228,7 @@ typedef struct {
     wchar_t *type;
     wchar_t *target;
     bool ok;
+    ULONGLONG request_generation;
     wchar_t value[192];
     wchar_t detail[256];
 } LiveCardResult;
@@ -294,6 +302,15 @@ typedef struct {
     CategoryVisual *categories;
     int category_count;
 } EntryTransaction;
+
+typedef struct {
+    bool active;
+    wchar_t path[MAX_PATH];
+    wchar_t **original_lines;
+    int original_count;
+    wchar_t **updated_lines;
+    int updated_count;
+} PendingScriptEdit;
 
 typedef struct {
     RECT rect;
@@ -374,6 +391,7 @@ typedef struct {
     LiveCardState *live_cards;
     int live_card_count;
     int live_card_capacity;
+    ULONGLONG next_request_generation;
     bool sounds_muted;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
@@ -964,6 +982,8 @@ static void start_rss_fetch(AppState *app, RssState *rss) {
     }
     request->hwnd = app->hwnd;
     request->result = result;
+    result->request_generation = ++app->next_request_generation;
+    rss->request_generation = result->request_generation;
     request->url = wcsdup_local(rss->url);
     if (!request->url) {
         free(result);
@@ -1112,6 +1132,8 @@ static void start_website_fetch(AppState *app, WebsiteState *website) {
     }
     request->hwnd = app->hwnd;
     request->result = result;
+    result->request_generation = ++app->next_request_generation;
+    website->request_generation = result->request_generation;
     request->url = wcsdup_local(website->url);
     if (!request->url) {
         free(result);
@@ -1208,14 +1230,63 @@ static void process_target_name(const wchar_t *target, wchar_t *name, size_t nam
     if (extension && _wcsicmp(extension, L".exe") == 0) *extension = L'\0';
 }
 
+static bool process_target_is_path(const wchar_t *target) {
+    return target && !PathIsRelativeW(target) &&
+           (wcschr(target, L'\\') != NULL || wcschr(target, L'/') != NULL);
+}
+
+static void normalize_process_target(const wchar_t *target, wchar_t *normalized,
+                                     size_t normalized_count) {
+    wchar_t unquoted[MAX_PATH];
+    const wchar_t *start = target ? target : L"";
+    const wchar_t *end;
+    size_t length;
+    while (*start && iswspace(*start)) start++;
+    if (*start == L'"') {
+        start++;
+        end = wcschr(start, L'"');
+        if (!end) end = start + wcslen(start);
+    } else {
+        end = start + wcslen(start);
+        while (end > start && iswspace(end[-1])) end--;
+    }
+    length = (size_t)(end - start);
+    if (length >= ARRAY_COUNT(unquoted)) length = ARRAY_COUNT(unquoted) - 1;
+    wmemcpy(unquoted, start, length);
+    unquoted[length] = L'\0';
+    if (process_target_is_path(unquoted)) {
+        DWORD copied = GetFullPathNameW(unquoted, (DWORD)normalized_count, normalized, NULL);
+        if (copied == 0 || copied >= normalized_count) {
+            wcsncpy_s(normalized, normalized_count, unquoted, _TRUNCATE);
+        }
+    } else {
+        process_target_name(unquoted, normalized, normalized_count);
+    }
+}
+
+static bool process_matches_target(const PROCESSENTRY32W *process, HANDLE handle,
+                                   const wchar_t *normalized_target) {
+    if (process_target_is_path(normalized_target)) {
+        wchar_t image_path[MAX_PATH];
+        DWORD image_count = ARRAY_COUNT(image_path);
+        return handle && QueryFullProcessImageNameW(handle, 0, image_path, &image_count) &&
+               _wcsicmp(image_path, normalized_target) == 0;
+    }
+    {
+        wchar_t name[MAX_PATH];
+        process_target_name(process->szExeFile, name, ARRAY_COUNT(name));
+        return _wcsicmp(name, normalized_target) == 0;
+    }
+}
+
 static ProcessState *find_process_state(AppState *app, const wchar_t *target, bool create) {
     int i;
-    wchar_t name[MAX_PATH];
+    wchar_t normalized[MAX_PATH];
     ProcessState *state;
-    process_target_name(target, name, ARRAY_COUNT(name));
-    if (!app || !name[0]) return NULL;
+    normalize_process_target(target, normalized, ARRAY_COUNT(normalized));
+    if (!app || !normalized[0]) return NULL;
     for (i = 0; i < app->process_count; ++i) {
-        if (app->processes[i].target && _wcsicmp(app->processes[i].target, name) == 0) {
+        if (app->processes[i].target && _wcsicmp(app->processes[i].target, normalized) == 0) {
             return &app->processes[i];
         }
     }
@@ -1230,7 +1301,7 @@ static ProcessState *find_process_state(AppState *app, const wchar_t *target, bo
     }
     state = &app->processes[app->process_count];
     memset(state, 0, sizeof(*state));
-    state->target = wcsdup_local(name);
+    state->target = wcsdup_local(normalized);
     if (!state->target) return NULL;
     app->process_count++;
     return state;
@@ -1244,20 +1315,22 @@ static void sample_process_state(AppState *app, ProcessState *state) {
     ULONGLONG now = GetTickCount64();
     DWORD count = 0;
     DWORD pid = 0;
+    if (!app || !state || !state->target || !state->target[0]) return;
     snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot != INVALID_HANDLE_VALUE) {
         memset(&process, 0, sizeof(process));
         process.dwSize = sizeof(process);
         if (Process32FirstW(snapshot, &process)) {
             do {
-                wchar_t name[MAX_PATH];
-                process_target_name(process.szExeFile, name, ARRAY_COUNT(name));
-                if (_wcsicmp(name, state->target) == 0) {
-                    HANDLE handle;
+                HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                                            FALSE, process.th32ProcessID);
+                if (!handle) {
+                    handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                         FALSE, process.th32ProcessID);
+                }
+                if (process_matches_target(&process, handle, state->target)) {
                     if (pid == 0) pid = process.th32ProcessID;
                     count++;
-                    handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                                         FALSE, process.th32ProcessID);
                     if (handle) {
                         FILETIME created, exited, kernel, user;
                         PROCESS_MEMORY_COUNTERS memory;
@@ -1269,8 +1342,10 @@ static void sample_process_state(AppState *app, ProcessState *state) {
                             working_set += memory.WorkingSetSize;
                         }
                         CloseHandle(handle);
+                        handle = NULL;
                     }
                 }
+                if (handle) CloseHandle(handle);
             } while (Process32NextW(snapshot, &process));
         }
         CloseHandle(snapshot);
@@ -1315,12 +1390,12 @@ static void sample_process_states(AppState *app) {
             int entry_index;
             for (entry_index = 0; entry_index < app->entries.count; ++entry_index) {
                 const Entry *entry = &app->entries.items[entry_index];
-                wchar_t name[MAX_PATH];
+                wchar_t normalized[MAX_PATH];
                 if (!entry->card_type ||
                     (_wcsicmp(entry->card_type, L"process") != 0 &&
                      _wcsicmp(entry->card_type, L"toggle-process") != 0)) continue;
-                process_target_name(entry->command, name, ARRAY_COUNT(name));
-                if (_wcsicmp(name, app->processes[state_index].target) == 0) {
+                normalize_process_target(entry->command, normalized, ARRAY_COUNT(normalized));
+                if (_wcsicmp(normalized, app->processes[state_index].target) == 0) {
                     referenced = true;
                     break;
                 }
@@ -1577,6 +1652,8 @@ static void start_live_card_fetch(AppState *app, LiveCardState *state) {
     }
     request->hwnd = app->hwnd;
     request->result = result;
+    result->request_generation = ++app->next_request_generation;
+    state->request_generation = result->request_generation;
     request->type = wcsdup_local(state->type);
     request->target = wcsdup_local(state->target);
     if (!request->type || !request->target) {
@@ -1642,11 +1719,18 @@ static void sample_live_card_states(AppState *app) {
     for (i = 0; i < app->live_card_count; ++i) {
         LiveCardState *state = &app->live_cards[i];
         if (_wcsicmp(state->type, L"ping") == 0 || _wcsicmp(state->type, L"storage") == 0) {
-            if (!state->fetching && (!state->ready || state->cycles_since_refresh >= 30)) {
+            int refresh_cycles = _wcsicmp(state->type, L"ping") == 0
+                ? PING_REFRESH_CYCLES
+                : STORAGE_REFRESH_CYCLES;
+            if (!state->fetching && !state->ready) {
                 state->cycles_since_refresh = 0;
                 start_live_card_fetch(app, state);
             } else if (state->ready && !state->fetching) {
                 state->cycles_since_refresh++;
+                if (state->cycles_since_refresh >= refresh_cycles) {
+                    state->cycles_since_refresh = 0;
+                    start_live_card_fetch(app, state);
+                }
             }
         } else if (_wcsicmp(state->type, L"battery") == 0) {
             sample_battery_card(state);
@@ -2411,6 +2495,13 @@ static void discard_entry_transaction(EntryTransaction *backup) {
     memset(backup, 0, sizeof(*backup));
 }
 
+static void discard_pending_script_edit(PendingScriptEdit *pending) {
+    if (!pending) return;
+    free_script_lines(pending->original_lines, pending->original_count);
+    free_script_lines(pending->updated_lines, pending->updated_count);
+    memset(pending, 0, sizeof(*pending));
+}
+
 static bool begin_entry_transaction(AppState *app, EntryTransaction *backup) {
     int i;
     if (!entry_list_clone(&backup->entries, &app->entries)) goto failed;
@@ -3048,15 +3139,20 @@ static void open_config_in_notepad(const AppState *app) {
     ShellExecuteW(app->hwnd, L"open", L"notepad.exe", app->config_path, NULL, SW_SHOWNORMAL);
 }
 
-static void reload_self(const AppState *app) {
+static void reload_self(AppState *app) {
     size_t need = wcslen(app->exe_path) + wcslen(app->config_path) + 8;
     wchar_t *params = (wchar_t *)calloc(need, sizeof(wchar_t));
     HINSTANCE result;
     if (!params) return;
     swprintf(params, need, L"\"%ls\"", app->config_path);
+    if (app->single_instance_mutex) {
+        CloseHandle(app->single_instance_mutex);
+        app->single_instance_mutex = NULL;
+    }
     result = ShellExecuteW(app->hwnd, L"open", app->exe_path, params, NULL, SW_SHOWNORMAL);
     free(params);
     if ((INT_PTR)result <= 32) {
+        acquire_single_instance(app);
         show_error_box(L"LaunchBox Error", L"Failed to reload LaunchBox.");
         return;
     }
@@ -5713,7 +5809,9 @@ static const wchar_t **collect_category_names(const AppState *app) {
    afterward so the entry stays file-referencing rather than getting
    re-embedded into launchbox.json. Entries without script_file pass straight
    through to prompt_entry_dialog unchanged. */
-static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *const *category_names, int category_count) {
+static bool edit_entry_via_dialog(AppState *app, Entry *entry,
+                                  const wchar_t *const *category_names, int category_count,
+                                  PendingScriptEdit *pending_script) {
     bool is_file_script = entry->script_file && entry->script_file[0];
     wchar_t full_path[MAX_PATH];
     bool confirmed;
@@ -5725,9 +5823,13 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *co
     }
 
     if (is_file_script) {
-        if (!resolve_script_file_path(app, entry->script_file, full_path, ARRAY_COUNT(full_path)) ||
+        if (!pending_script ||
+            !resolve_script_file_path(app, entry->script_file, full_path, ARRAY_COUNT(full_path)) ||
+            !read_script_file_lines(full_path, &pending_script->original_lines,
+                                    &pending_script->original_count) ||
             !read_script_file_lines(full_path, &entry->script_lines, &entry->script_count)) {
             show_error_box(L"LaunchBox Error", L"Failed to read script file for editing.");
+            discard_pending_script_edit(pending_script);
             free_entry(&original);
             return false;
         }
@@ -5738,14 +5840,20 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry, const wchar_t *co
 
     if (is_file_script) {
         int i;
-        if (confirmed && !write_script_lines_to_file(full_path, entry->script_lines, entry->script_count, FILE_ATTRIBUTE_NORMAL)) {
-            show_error_box(L"LaunchBox Error", L"Failed to save script file.");
-            confirmed = false;
+        if (confirmed) {
+            pending_script->active = true;
+            wcscpy_s(pending_script->path, ARRAY_COUNT(pending_script->path), full_path);
+            pending_script->updated_lines = entry->script_lines;
+            pending_script->updated_count = entry->script_count;
+            entry->script_lines = NULL;
+            entry->script_count = 0;
+        } else {
+            for (i = 0; i < entry->script_count; ++i) free(entry->script_lines[i]);
+            free(entry->script_lines);
+            entry->script_lines = NULL;
+            entry->script_count = 0;
+            discard_pending_script_edit(pending_script);
         }
-        for (i = 0; i < entry->script_count; ++i) free(entry->script_lines[i]);
-        free(entry->script_lines);
-        entry->script_lines = NULL;
-        entry->script_count = 0;
     }
     if (!confirmed) {
         free_entry(entry);
@@ -5760,17 +5868,33 @@ static void edit_entry_at(AppState *app, int index) {
     const wchar_t **category_names;
     bool confirmed;
     EntryTransaction backup = {0};
+    PendingScriptEdit pending_script = {0};
     if (!app || index < 0 || index >= app->entries.count) return;
 
     if (!begin_entry_transaction(app, &backup)) return;
     category_names = collect_category_names(app);
-    confirmed = edit_entry_via_dialog(app, &app->entries.items[index], category_names, app->category_count);
+    confirmed = edit_entry_via_dialog(app, &app->entries.items[index], category_names,
+                                      app->category_count, &pending_script);
     free(category_names);
     if (!confirmed) {
         discard_entry_transaction(&backup);
         return;
     }
-    commit_entry_transaction(app, &backup);
+    if (pending_script.active &&
+        !write_script_lines_to_file(pending_script.path, pending_script.updated_lines,
+                                    pending_script.updated_count, FILE_ATTRIBUTE_NORMAL)) {
+        show_error_box(L"LaunchBox Error", L"Failed to save script file. The change was rolled back.");
+        rollback_entry_transaction(app, &backup);
+        discard_pending_script_edit(&pending_script);
+        return;
+    }
+    if (!commit_entry_transaction(app, &backup) && pending_script.active &&
+        !write_script_lines_to_file(pending_script.path, pending_script.original_lines,
+                                    pending_script.original_count, FILE_ATTRIBUTE_NORMAL)) {
+        show_error_box(L"LaunchBox Error",
+                       L"The config was rolled back, but the original script file could not be restored.");
+    }
+    discard_pending_script_edit(&pending_script);
 }
 
 static void new_card_with_category(AppState *app, const wchar_t *category_name) {
@@ -5797,7 +5921,7 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
     }
 
     category_names = collect_category_names(app);
-    confirmed = edit_entry_via_dialog(app, &entry, category_names, app->category_count);
+    confirmed = edit_entry_via_dialog(app, &entry, category_names, app->category_count, NULL);
     free(category_names);
     if (!confirmed) {
         free_entry(&entry);
@@ -5947,7 +6071,7 @@ static bool stop_monitored_processes(const Entry *entry) {
     wchar_t target[MAX_PATH];
     bool found = false;
     bool stopped = true;
-    process_target_name(entry->command, target, ARRAY_COUNT(target));
+    normalize_process_target(entry->command, target, ARRAY_COUNT(target));
     if (!target[0]) return false;
     snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return false;
@@ -5955,18 +6079,22 @@ static bool stop_monitored_processes(const Entry *entry) {
     process.dwSize = sizeof(process);
     if (Process32FirstW(snapshot, &process)) {
         do {
-            wchar_t name[MAX_PATH];
-            process_target_name(process.szExeFile, name, ARRAY_COUNT(name));
-            if (_wcsicmp(name, target) == 0) {
-                HANDLE handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, process.th32ProcessID);
+            HANDLE query_handle = process_target_is_path(target)
+                ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process.th32ProcessID)
+                : NULL;
+            if (process_matches_target(&process, query_handle, target)) {
+                HANDLE stop_handle;
                 found = true;
-                if (!handle || !TerminateProcess(handle, 0)) {
+                stop_handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE,
+                                          FALSE, process.th32ProcessID);
+                if (!stop_handle || !TerminateProcess(stop_handle, 0)) {
                     stopped = false;
                 } else {
-                    WaitForSingleObject(handle, 5000);
+                    WaitForSingleObject(stop_handle, 5000);
                 }
-                if (handle) CloseHandle(handle);
+                if (stop_handle) CloseHandle(stop_handle);
             }
+            if (query_handle) CloseHandle(query_handle);
         } while (Process32NextW(snapshot, &process));
     }
     CloseHandle(snapshot);
@@ -6101,7 +6229,16 @@ static void launch_split_secondary(Entry *entry) {
 }
 
 static void toggle_process_card(AppState *app, Entry *entry) {
-    ProcessState *state = find_process_state(app, entry->command, true);
+    ProcessState *state;
+    if (!entry->command || !entry->command[0]) {
+        show_error_box(L"LaunchBox", L"Set the application executable in the card's Command field first.");
+        return;
+    }
+    state = find_process_state(app, entry->command, true);
+    if (!state) {
+        show_error_box(L"LaunchBox Error", L"The application monitor could not be prepared.");
+        return;
+    }
     sample_process_state(app, state);
     if (state && state->running) {
         if (!stop_monitored_processes(entry)) {
@@ -6863,7 +7000,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_APP_RSS_UPDATED: {
             RssFetchResult *result = (RssFetchResult *)lParam;
             RssState *rss = result ? find_rss_state(app, result->url) : NULL;
-            if (rss) {
+            if (rss && rss->request_generation == result->request_generation) {
                 rss->fetching = false;
                 if (result->count > 0) {
                     int i;
@@ -6889,7 +7026,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_APP_WEBSITE_UPDATED: {
             WebsiteResult *result = (WebsiteResult *)lParam;
             WebsiteState *website = result ? find_website_state(app, result->url, false) : NULL;
-            if (website) {
+            if (website && website->request_generation == result->request_generation) {
                 website->fetching = false;
                 website->checked = true;
                 website->online = result->online;
@@ -6909,7 +7046,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_APP_LIVE_CARD_UPDATED: {
             LiveCardResult *result = (LiveCardResult *)lParam;
             LiveCardState *state = result ? find_live_card_state(app, result->type, result->target, false) : NULL;
-            if (state) {
+            if (state && state->request_generation == result->request_generation) {
                 state->fetching = false;
                 state->ready = true;
                 state->ok = result->ok;

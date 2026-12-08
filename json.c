@@ -594,8 +594,11 @@ static bool parse_config_json(const char *json, EntryList *list, Palette *colors
     p.cur = json;
     skip_ws(&p);
     if (*p.cur == '[') {
+        bool ok;
         *needs_save = true;
-        return parse_entries_array(&p, list);
+        ok = parse_entries_array(&p, list);
+        skip_ws(&p);
+        return ok && *p.cur == '\0';
     }
     if (!consume_char(&p, '{')) return false;
     skip_ws(&p);
@@ -622,7 +625,8 @@ static bool parse_config_json(const char *json, EntryList *list, Palette *colors
         if (!consume_char(&p, ',')) return false;
     }
     *needs_save = color_mask != COLOR_ALL;
-    return found_cards;
+    skip_ws(&p);
+    return found_cards && *p.cur == '\0';
 }
 
 static bool read_file_utf8(const wchar_t *path, char **out_data) {

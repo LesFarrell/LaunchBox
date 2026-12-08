@@ -23,6 +23,17 @@ static int write_fixture(const wchar_t *path) {
     return fclose(file) == 0;
 }
 
+static int write_text_fixture(const wchar_t *path, const char *text) {
+    FILE *file = NULL;
+    size_t length = strlen(text);
+    if (_wfopen_s(&file, path, L"wb") != 0 || !file) return 0;
+    if (fwrite(text, 1, length, file) != length) {
+        fclose(file);
+        return 0;
+    }
+    return fclose(file) == 0;
+}
+
 static char *read_file(const wchar_t *path) {
     FILE *file = NULL;
     long length;
@@ -47,6 +58,7 @@ int main(void) {
     const wchar_t *input_path = L"json_test_input.tmp";
     const wchar_t *output_path = L"json_test_output.tmp";
     const wchar_t *protected_path = L"json_test_protected.tmp";
+    const wchar_t *trailing_path = L"json_test_trailing.tmp";
     EntryList entries = {0};
     EntryList reloaded = {0};
     Palette colors = {0};
@@ -109,6 +121,9 @@ int main(void) {
         reloaded_colors.failure_text != colors.failure_text ||
         reloaded_colors.graph_primary_line != colors.graph_primary_line ||
         reloaded_colors.graph_secondary_line != colors.graph_secondary_line) goto done;
+    if (!write_text_fixture(trailing_path, "[{\"title\":\"Invalid suffix\"}] trailing") ||
+        load_config_from_file(trailing_path, &reloaded, &reloaded_colors, &needs_save) !=
+            JSON_LOAD_PARSE_ERROR) goto done;
     if (_wfopen_s(&protected_file, protected_path, L"wb") != 0 || !protected_file) goto done;
     if (fwrite("preserve", 1, 8, protected_file) != 8) {
         fclose(protected_file);
@@ -134,6 +149,7 @@ done:
     free_entries(&reloaded);
     _wremove(input_path);
     _wremove(output_path);
+    _wremove(trailing_path);
     SetFileAttributesW(protected_path, FILE_ATTRIBUTE_NORMAL);
     _wremove(protected_path);
     if (!passed) {
