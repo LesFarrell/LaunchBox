@@ -214,6 +214,13 @@ typedef struct {
 } ProcessState;
 
 typedef struct {
+    ULONGLONG process_time;
+    ULONGLONG working_set;
+    DWORD count;
+    DWORD pid;
+} ProcessSample;
+
+typedef struct {
     wchar_t *type;
     wchar_t *target;
     bool ready;
@@ -1102,42 +1109,61 @@ static ProcessState *find_process_state(AppState *app, const wchar_t *target, bo
     return state;
 }
 
-static void sample_process_state(AppState *app, ProcessState *state) {
+static void collect_process_samples(ProcessState *states, int state_count,
+                                    ProcessSample *samples) {
     HANDLE snapshot;
     PROCESSENTRY32W process;
-    ULONGLONG process_time = 0;
-    ULONGLONG working_set = 0;
-    ULONGLONG now = GetTickCount64();
-    DWORD count = 0;
-    DWORD pid = 0;
-    if (!app || !state || !state->target || !state->target[0]) return;
+    bool has_path_target = false;
+    int state_index;
+    if (!states || state_count <= 0 || !samples) return;
+    for (state_index = 0; state_index < state_count; ++state_index) {
+        if (process_target_requires_path_query(states[state_index].target)) {
+            has_path_target = true;
+            break;
+        }
+    }
     snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot != INVALID_HANDLE_VALUE) {
         memset(&process, 0, sizeof(process));
         process.dwSize = sizeof(process);
         if (Process32FirstW(snapshot, &process)) {
             do {
-                HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                                            FALSE, process.th32ProcessID);
+                FILETIME created, exited, kernel, user;
+                PROCESS_MEMORY_COUNTERS memory;
+                ULONGLONG process_time = 0;
+                ULONGLONG working_set = 0;
+                int i;
+                bool basename_match = false;
+                HANDLE handle;
+                if (!has_path_target) {
+                    for (i = 0; i < state_count; ++i) {
+                        if (process_matches_target(&process, NULL, states[i].target)) {
+                            basename_match = true;
+                            break;
+                        }
+                    }
+                    if (!basename_match) continue;
+                }
+                handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                                     FALSE, process.th32ProcessID);
                 if (!handle) {
                     handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
                                          FALSE, process.th32ProcessID);
                 }
-                if (process_matches_target(&process, handle, state->target)) {
-                    if (pid == 0) pid = process.th32ProcessID;
-                    count++;
-                    if (handle) {
-                        FILETIME created, exited, kernel, user;
-                        PROCESS_MEMORY_COUNTERS memory;
-                        if (GetProcessTimes(handle, &created, &exited, &kernel, &user)) {
-                            process_time += filetime_value(kernel) + filetime_value(user);
-                        }
-                        memset(&memory, 0, sizeof(memory));
-                        if (GetProcessMemoryInfo(handle, &memory, sizeof(memory))) {
-                            working_set += memory.WorkingSetSize;
-                        }
-                        CloseHandle(handle);
-                        handle = NULL;
+                if (handle && GetProcessTimes(handle, &created, &exited, &kernel, &user)) {
+                    process_time = filetime_value(kernel) + filetime_value(user);
+                }
+                memset(&memory, 0, sizeof(memory));
+                if (handle && GetProcessMemoryInfo(handle, &memory, sizeof(memory))) {
+                    working_set = memory.WorkingSetSize;
+                }
+                for (i = 0; i < state_count; ++i) {
+                    if (states[i].target &&
+                        process_matches_target(&process, handle, states[i].target)) {
+                        if (samples[i].pid == 0) samples[i].pid = process.th32ProcessID;
+                        samples[i].count++;
+                        samples[i].process_time += process_time;
+                        samples[i].working_set += working_set;
                     }
                 }
                 if (handle) CloseHandle(handle);
@@ -1145,38 +1171,53 @@ static void sample_process_state(AppState *app, ProcessState *state) {
         }
         CloseHandle(snapshot);
     }
-    if (count > 0 && state->cpu_ready && now > state->previous_sample_tick &&
-        process_time >= state->previous_process_time && app->monitor.logical_processors > 0) {
+}
+
+static void update_process_state(AppState *app, ProcessState *state,
+                                 const ProcessSample *sample, ULONGLONG now) {
+    if (sample->count > 0 && state->cpu_ready && now > state->previous_sample_tick &&
+        sample->process_time >= state->previous_process_time && app->monitor.logical_processors > 0) {
         double elapsed_100ns = (double)(now - state->previous_sample_tick) * 10000.0;
-        state->cpu_percent = 100.0 * (double)(process_time - state->previous_process_time) /
+        state->cpu_percent = 100.0 * (double)(sample->process_time - state->previous_process_time) /
                              (elapsed_100ns * app->monitor.logical_processors);
         if (state->cpu_percent > 100.0) state->cpu_percent = 100.0;
     } else {
         state->cpu_percent = 0.0;
     }
-    state->running = count > 0;
-    state->pid = pid;
-    state->process_count = count;
-    state->working_set = working_set;
-    state->previous_process_time = process_time;
+    state->running = sample->count > 0;
+    state->pid = sample->pid;
+    state->process_count = sample->count;
+    state->working_set = sample->working_set;
+    state->previous_process_time = sample->process_time;
     state->previous_sample_tick = now;
-    state->cpu_ready = count > 0;
+    state->cpu_ready = sample->count > 0;
     if (state->history_count == MONITOR_HISTORY) {
         memmove(state->cpu_history, state->cpu_history + 1,
                 sizeof(state->cpu_history) - sizeof(state->cpu_history[0]));
         memmove(state->memory_history, state->memory_history + 1,
                 sizeof(state->memory_history) - sizeof(state->memory_history[0]));
         state->cpu_history[MONITOR_HISTORY - 1] = state->cpu_percent;
-        state->memory_history[MONITOR_HISTORY - 1] = (double)working_set / (1024.0 * 1024.0);
+        state->memory_history[MONITOR_HISTORY - 1] =
+            (double)sample->working_set / (1024.0 * 1024.0);
     } else {
         state->cpu_history[state->history_count] = state->cpu_percent;
-        state->memory_history[state->history_count] = (double)working_set / (1024.0 * 1024.0);
+        state->memory_history[state->history_count] =
+            (double)sample->working_set / (1024.0 * 1024.0);
         state->history_count++;
     }
 }
 
+static void sample_process_state(AppState *app, ProcessState *state) {
+    ProcessSample sample = {0};
+    if (!app || !state || !state->target || !state->target[0]) return;
+    collect_process_samples(state, 1, &sample);
+    update_process_state(app, state, &sample, GetTickCount64());
+}
+
 static void sample_process_states(AppState *app) {
     int i;
+    ProcessSample *samples;
+    ULONGLONG now;
     if (!app) return;
     {
         int state_index = 0;
@@ -1215,7 +1256,15 @@ static void sample_process_states(AppState *app) {
             find_process_state(app, entry->command, true);
         }
     }
-    for (i = 0; i < app->process_count; ++i) sample_process_state(app, &app->processes[i]);
+    if (app->process_count == 0) return;
+    samples = (ProcessSample *)calloc((size_t)app->process_count, sizeof(ProcessSample));
+    if (!samples) return;
+    collect_process_samples(app->processes, app->process_count, samples);
+    now = GetTickCount64();
+    for (i = 0; i < app->process_count; ++i) {
+        update_process_state(app, &app->processes[i], &samples[i], now);
+    }
+    free(samples);
 }
 
 static void free_process_states(AppState *app) {
@@ -1663,14 +1712,20 @@ static int find_category_index(const AppState *app, const wchar_t *name) {
     return -1;
 }
 
-static bool app_has_monitor_cards(const AppState *app) {
+static void sample_timed_monitor_cards(AppState *app) {
+    bool has_system_monitor = false;
+    bool has_process_monitor = false;
+    bool has_live_card = false;
     int i;
     for (i = 0; i < app->entries.count; ++i) {
-        if (entry_is_monitor(&app->entries.items[i]) || entry_is_process(&app->entries.items[i]) ||
-            entry_is_live_card(&app->entries.items[i]) ||
-            entry_is_toggle_process(&app->entries.items[i])) return true;
+        const Entry *entry = &app->entries.items[i];
+        if (entry_is_monitor(entry)) has_system_monitor = true;
+        if (entry_is_process(entry) || entry_is_toggle_process(entry)) has_process_monitor = true;
+        if (entry_is_live_card(entry)) has_live_card = true;
     }
-    return false;
+    if (has_system_monitor) sample_monitor_state(app);
+    if (has_process_monitor) sample_process_states(app);
+    if (has_live_card) sample_live_card_states(app);
 }
 
 static void invalidate_visible_monitor_cards(AppState *app) {
@@ -1681,6 +1736,9 @@ static void invalidate_visible_monitor_cards(AppState *app) {
         if (!entry_is_monitor(&app->entries.items[i]) && !entry_is_process(&app->entries.items[i]) &&
             !entry_is_live_card(&app->entries.items[i]) &&
             !entry_is_toggle_process(&app->entries.items[i])) continue;
+        if (entry_is_live_card(&app->entries.items[i]) &&
+            (_wcsicmp(app->entries.items[i].card_type, L"ping") == 0 ||
+             _wcsicmp(app->entries.items[i].card_type, L"storage") == 0)) continue;
         category_index = app->cards[i].category_index;
         if (category_index >= 0 && app->categories[category_index].collapsed) continue;
         rect = app->cards[i].rect;
@@ -6782,12 +6840,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 return 0;
             }
             if (wParam == MONITOR_TIMER_ID) {
-                if (app_has_monitor_cards(app)) {
-                    sample_monitor_state(app);
-                    sample_process_states(app);
-                    sample_live_card_states(app);
-                    invalidate_visible_monitor_cards(app);
-                }
+                sample_timed_monitor_cards(app);
+                invalidate_visible_monitor_cards(app);
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
