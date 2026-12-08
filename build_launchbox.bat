@@ -37,6 +37,27 @@ if /i "%~1"=="test" (
     del /q entry_kind_tests.exe entry_kind_tests.obj entry_kind.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE process_match_tests.c process_match.c /Fe:process_match_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\process_match_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q process_match_tests.exe process_match_tests.obj process_match.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE path_utils_tests.c path_utils.c /Fe:path_utils_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\path_utils_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q path_utils_tests.exe path_utils_tests.obj path_utils.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE web_client_tests.c web_client.c feed_parser.c /Fe:web_client_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\web_client_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q web_client_tests.exe web_client_tests.obj web_client.obj feed_parser.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
     cl.exe /nologo /W4 /WX /MT /utf-8 script_io_tests.c script_io.c /Fe:script_io_tests.exe
     if errorlevel 1 exit /b !errorlevel!
     .\script_io_tests.exe
@@ -59,9 +80,9 @@ if /i "%~1"=="test" (
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 )
 
-cl.exe /nologo /W4 /WX /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entry.c entry_kind.c palette.c script_io.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
+cl.exe /nologo /W4 /WX /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entry.c entry_kind.c process_match.c path_utils.c web_client.c palette.c script_io.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:launchbox.exe /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
 set "BUILD_ERROR=!errorlevel!"
-del /q launchbox.obj entry.obj entry_kind.obj palette.obj script_io.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
+del /q launchbox.obj entry.obj entry_kind.obj process_match.obj path_utils.obj web_client.obj palette.obj script_io.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
 if not "!BUILD_ERROR!"=="0" exit /b !BUILD_ERROR!
 
 echo Built launchbox.exe

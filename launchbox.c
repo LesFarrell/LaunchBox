@@ -8,7 +8,6 @@
 #include <windowsx.h>
 #include <shlwapi.h>
 #include <commdlg.h>
-#include <winhttp.h>
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <objbase.h>
@@ -26,6 +25,9 @@
 #include "feed_parser.h"
 #include "script_io.h"
 #include "entry_kind.h"
+#include "process_match.h"
+#include "path_utils.h"
+#include "web_client.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -43,7 +45,6 @@
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "comdlg32.lib")
-#pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "pdh.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "psapi.lib")
@@ -799,85 +800,13 @@ static void cleanup_monitor_state(AppState *app) {
     memset(&app->monitor, 0, sizeof(app->monitor));
 }
 
-static wchar_t *download_rss_xml(const wchar_t *url, wchar_t *error, size_t error_count) {
-    URL_COMPONENTSW parts;
-    wchar_t host[256] = L"";
-    wchar_t path[2048] = L"";
-    wchar_t extra[1024] = L"";
-    wchar_t object_name[3072];
-    HINTERNET session = NULL;
-    HINTERNET connection = NULL;
-    HINTERNET request = NULL;
-    char *bytes = NULL;
-    size_t length = 0;
-    wchar_t *xml = NULL;
-    DWORD status = 0;
-    DWORD status_size = sizeof(status);
-    memset(&parts, 0, sizeof(parts));
-    parts.dwStructSize = sizeof(parts);
-    parts.lpszHostName = host;
-    parts.dwHostNameLength = ARRAY_COUNT(host);
-    parts.lpszUrlPath = path;
-    parts.dwUrlPathLength = ARRAY_COUNT(path);
-    parts.lpszExtraInfo = extra;
-    parts.dwExtraInfoLength = ARRAY_COUNT(extra);
-    if (!WinHttpCrackUrl(url, 0, 0, &parts)) goto failed;
-    swprintf(object_name, ARRAY_COUNT(object_name), L"%ls%ls", path[0] ? path : L"/", extra);
-    session = WinHttpOpen(L"LaunchBox RSS/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) goto failed;
-    WinHttpSetTimeouts(session, 5000, 5000, 5000, 10000);
-    connection = WinHttpConnect(session, host, parts.nPort, 0);
-    if (!connection) goto failed;
-    request = WinHttpOpenRequest(connection, L"GET", object_name, NULL, WINHTTP_NO_REFERER,
-                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                 parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
-    if (!request) goto failed;
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, NULL)) goto failed;
-    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                             WINHTTP_NO_HEADER_INDEX) || status < 200 || status >= 300) goto failed;
-    for (;;) {
-        DWORD available = 0;
-        DWORD read = 0;
-        char *grown;
-        if (!WinHttpQueryDataAvailable(request, &available)) goto failed;
-        if (available == 0) break;
-        if (length + available > 2 * 1024 * 1024) goto failed;
-        grown = (char *)realloc(bytes, length + available + 1);
-        if (!grown) goto failed;
-        bytes = grown;
-        if (!WinHttpReadData(request, bytes + length, available, &read)) goto failed;
-        length += read;
-    }
-    if (!bytes || length == 0) goto failed;
-    xml = decode_feed_document((const unsigned char *)bytes, length);
-    if (!xml) goto failed;
-    free(bytes);
-    WinHttpCloseHandle(request);
-    WinHttpCloseHandle(connection);
-    WinHttpCloseHandle(session);
-    return xml;
-
-failed:
-    if (error && error_count > 0) wcscpy_s(error, error_count, L"Unable to update the news feed");
-    free(bytes);
-    free(xml);
-    if (request) WinHttpCloseHandle(request);
-    if (connection) WinHttpCloseHandle(connection);
-    if (session) WinHttpCloseHandle(session);
-    return NULL;
-}
-
 static DWORD WINAPI rss_fetch_thread_proc(LPVOID parameter) {
     RssFetchRequest *request = (RssFetchRequest *)parameter;
     RssFetchResult *result = request->result;
     wchar_t *xml = NULL;
     result->url = request->url;
     request->url = NULL;
-    xml = download_rss_xml(result->url, result->error, ARRAY_COUNT(result->error));
+    xml = web_download_feed_document(result->url, result->error, ARRAY_COUNT(result->error));
     if (xml) {
         result->count = parse_feed_items(xml, result->titles, result->links, RSS_MAX_ITEMS);
         if (result->count == 0 && !result->error[0]) {
@@ -1020,71 +949,14 @@ static void free_website_result(WebsiteResult *result) {
     free(result);
 }
 
-static bool probe_website(const wchar_t *url, DWORD *status_code,
-                          ULONGLONG *response_ms, wchar_t *error, size_t error_count) {
-    URL_COMPONENTSW parts;
-    wchar_t host[256] = L"";
-    wchar_t path[2048] = L"";
-    wchar_t extra[1024] = L"";
-    wchar_t object_name[3072];
-    HINTERNET session = NULL;
-    HINTERNET connection = NULL;
-    HINTERNET request = NULL;
-    DWORD status = 0;
-    DWORD status_size = sizeof(status);
-    ULONGLONG started = GetTickCount64();
-    bool ok = false;
-
-    memset(&parts, 0, sizeof(parts));
-    parts.dwStructSize = sizeof(parts);
-    parts.lpszHostName = host;
-    parts.dwHostNameLength = ARRAY_COUNT(host);
-    parts.lpszUrlPath = path;
-    parts.dwUrlPathLength = ARRAY_COUNT(path);
-    parts.lpszExtraInfo = extra;
-    parts.dwExtraInfoLength = ARRAY_COUNT(extra);
-    if (!WinHttpCrackUrl(url, 0, 0, &parts) ||
-        (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS)) goto cleanup;
-    swprintf_s(object_name, ARRAY_COUNT(object_name), L"%ls%ls", path[0] ? path : L"/", extra);
-    session = WinHttpOpen(L"LaunchBox Website Monitor/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) goto cleanup;
-    WinHttpSetTimeouts(session, 5000, 5000, 5000, 10000);
-    connection = WinHttpConnect(session, host, parts.nPort, 0);
-    if (!connection) goto cleanup;
-    request = WinHttpOpenRequest(connection, L"GET", object_name, NULL, WINHTTP_NO_REFERER,
-                                 WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                 parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
-    if (!request ||
-        !WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, NULL) ||
-        !WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                             WINHTTP_NO_HEADER_INDEX)) goto cleanup;
-    ok = status >= 200 && status < 400;
-
-cleanup:
-    if (status_code) *status_code = status;
-    if (response_ms) *response_ms = GetTickCount64() - started;
-    if (!ok && error && error_count > 0) {
-        wcscpy_s(error, error_count,
-                  status ? L"Website returned an error" : L"Website could not be reached");
-    }
-    if (request) WinHttpCloseHandle(request);
-    if (connection) WinHttpCloseHandle(connection);
-    if (session) WinHttpCloseHandle(session);
-    return ok;
-}
-
 static DWORD WINAPI website_fetch_thread_proc(LPVOID parameter) {
     WebsiteRequest *request = (WebsiteRequest *)parameter;
     WebsiteResult *result = request->result;
     result->url = request->url;
     request->url = NULL;
-    result->online = probe_website(result->url, &result->status_code,
-                                   &result->response_ms, result->error,
-                                   ARRAY_COUNT(result->error));
+    result->online = web_probe_website(result->url, &result->status_code,
+                                       &result->response_ms, result->error,
+                                       ARRAY_COUNT(result->error));
     if (!PostMessageW(request->hwnd, WM_APP_WEBSITE_UPDATED, 0, (LPARAM)result)) {
         free_website_result(result);
     }
@@ -1200,83 +1072,6 @@ static void free_website_states(AppState *app) {
     app->websites = NULL;
     app->website_count = 0;
     app->website_capacity = 0;
-}
-
-static void process_target_name(const wchar_t *target, wchar_t *name, size_t name_count) {
-    wchar_t path[MAX_PATH];
-    const wchar_t *start = target ? target : L"";
-    const wchar_t *end;
-    const wchar_t *base;
-    wchar_t *extension;
-    size_t length;
-
-    while (*start && iswspace(*start)) start++;
-    if (*start == L'"') {
-        start++;
-        end = wcschr(start, L'"');
-        if (!end) end = start + wcslen(start);
-    } else {
-        end = start + wcslen(start);
-        while (end > start && iswspace(end[-1])) end--;
-    }
-    length = (size_t)(end - start);
-    if (length >= ARRAY_COUNT(path)) length = ARRAY_COUNT(path) - 1;
-    wmemcpy(path, start, length);
-    path[length] = L'\0';
-
-    base = PathFindFileNameW(path);
-    wcscpy_s(name, name_count, base);
-    extension = PathFindExtensionW(name);
-    if (extension && _wcsicmp(extension, L".exe") == 0) *extension = L'\0';
-}
-
-static bool process_target_is_path(const wchar_t *target) {
-    return target && !PathIsRelativeW(target) &&
-           (wcschr(target, L'\\') != NULL || wcschr(target, L'/') != NULL);
-}
-
-static void normalize_process_target(const wchar_t *target, wchar_t *normalized,
-                                     size_t normalized_count) {
-    wchar_t unquoted[MAX_PATH];
-    const wchar_t *start = target ? target : L"";
-    const wchar_t *end;
-    size_t length;
-    while (*start && iswspace(*start)) start++;
-    if (*start == L'"') {
-        start++;
-        end = wcschr(start, L'"');
-        if (!end) end = start + wcslen(start);
-    } else {
-        end = start + wcslen(start);
-        while (end > start && iswspace(end[-1])) end--;
-    }
-    length = (size_t)(end - start);
-    if (length >= ARRAY_COUNT(unquoted)) length = ARRAY_COUNT(unquoted) - 1;
-    wmemcpy(unquoted, start, length);
-    unquoted[length] = L'\0';
-    if (process_target_is_path(unquoted)) {
-        DWORD copied = GetFullPathNameW(unquoted, (DWORD)normalized_count, normalized, NULL);
-        if (copied == 0 || copied >= normalized_count) {
-            wcsncpy_s(normalized, normalized_count, unquoted, _TRUNCATE);
-        }
-    } else {
-        process_target_name(unquoted, normalized, normalized_count);
-    }
-}
-
-static bool process_matches_target(const PROCESSENTRY32W *process, HANDLE handle,
-                                   const wchar_t *normalized_target) {
-    if (process_target_is_path(normalized_target)) {
-        wchar_t image_path[MAX_PATH];
-        DWORD image_count = ARRAY_COUNT(image_path);
-        return handle && QueryFullProcessImageNameW(handle, 0, image_path, &image_count) &&
-               _wcsicmp(image_path, normalized_target) == 0;
-    }
-    {
-        wchar_t name[MAX_PATH];
-        process_target_name(process->szExeFile, name, ARRAY_COUNT(name));
-        return _wcsicmp(name, normalized_target) == 0;
-    }
 }
 
 static ProcessState *find_process_state(AppState *app, const wchar_t *target, bool create) {
@@ -6079,9 +5874,8 @@ static bool stop_monitored_processes(const Entry *entry) {
     process.dwSize = sizeof(process);
     if (Process32FirstW(snapshot, &process)) {
         do {
-            HANDLE query_handle = process_target_is_path(target)
-                ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process.th32ProcessID)
-                : NULL;
+            HANDLE query_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,
+                                              FALSE, process.th32ProcessID);
             if (process_matches_target(&process, query_handle, target)) {
                 HANDLE stop_handle;
                 found = true;
@@ -7212,27 +7006,6 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-static void build_default_config_path(wchar_t *path, size_t count, const wchar_t *exe_path) {
-    wchar_t dir[MAX_PATH];
-    wcscpy_s(dir, ARRAY_COUNT(dir), exe_path);
-    PathRemoveFileSpecW(dir);
-    swprintf(path, count, L"%ls\\launchbox.json", dir);
-}
-
-static void build_window_state_path(wchar_t *path, size_t count, const wchar_t *exe_path) {
-    wchar_t dir[MAX_PATH];
-    wcscpy_s(dir, ARRAY_COUNT(dir), exe_path);
-    PathRemoveFileSpecW(dir);
-    swprintf(path, count, L"%ls\\launchbox_window.ini", dir);
-}
-
-static void build_scripts_dir_path(wchar_t *path, size_t count, const wchar_t *config_path) {
-    wchar_t dir[MAX_PATH];
-    wcscpy_s(dir, ARRAY_COUNT(dir), config_path);
-    PathRemoveFileSpecW(dir);
-    swprintf(path, count, L"%ls\\scripts", dir);
 }
 
 static void load_persisted_window_size(AppState *app) {

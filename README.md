@@ -44,13 +44,16 @@ The output is `launchbox.exe` in the project folder.
 - `launchbox.c` owns application startup, top-level state, layout, rendering, and Windows message routing.
 - `entry.c` owns `Entry`/`EntryList` allocation, cloning, appending, and cleanup.
 - `entry_kind.c` centralizes card-type classification used by rendering and behavior.
+- `process_match.c` normalizes process targets and performs safe basename/full-path matching.
+- `path_utils.c` derives configuration, window-state, and scripts paths.
+- `web_client.c` owns WinHTTP feed downloads and website availability probes.
 - `json.c` loads and atomically saves configuration data.
 - `palette.c` defines the built-in colour defaults.
 - `script_io.c` decodes UTF-8/UTF-16 script files into lines.
 - `feed_parser.c` decodes RSS/Atom documents and extracts feed items.
 - `dialogs.c` implements palette-matched prompts, menus, messages, and the card editor.
 
-`build_launchbox.bat test` runs dedicated model, card-type, script I/O, feed parser, and JSON tests before building the application.
+`build_launchbox.bat test` runs eight dedicated suites covering the entry model, card types, process matching, path derivation, HTTP validation, script I/O, feed parsing, and JSON before building the application.
 
 ## Using the interface
 
