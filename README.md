@@ -319,15 +319,15 @@ Toggle status refreshes automatically while LaunchBox is open.
 | Wi-Fi Activity | `wifi-activity` | Not required; click opens Wi-Fi settings |
 | GPU Monitor | `gpu` | Not required; click opens Task Manager |
 | General Status | `status` | Not required; click opens Task Manager |
-| Website Monitor | `website` | Full HTTP or HTTPS URL |
+| Website Monitor (30s) | `website` | Full HTTP or HTTPS URL |
 | Application Monitor | `process` | Executable name or path |
-| Ping Monitor | `ping` | Hostname or IP address |
+| Ping Monitor (30s) | `ping` | Hostname or IP address |
 | Battery Status | `battery` | Not required |
 | Wi-Fi Status | `wifi` | Not required |
 | Storage Free | `storage` | Drive or folder path |
 | Sound Only | `sound` | No command; plays the configured activation WAV |
 
-Monitor and status cards refresh automatically. Clicking one either refreshes it or opens its associated Windows tool, depending on the type.
+Monitor and status cards refresh automatically. Website and ping monitors check their targets every 30 seconds. Clicking a card either refreshes it or opens its associated Windows tool, depending on the type.
 
 ## More ready-to-copy examples
 
@@ -361,7 +361,7 @@ Clicking this card opens Task Manager.
 }
 ```
 
-The card reports response time and HTTP status. Click it to open the website.
+The card checks the website every 30 seconds and reports response time and HTTP status. Click it to open the website.
 
 ### Application monitor
 
@@ -378,7 +378,7 @@ The card reports response time and HTTP status. Click it to open the website.
 }
 ```
 
-The card displays running or stopped state, the process PID, and rolling CPU and memory usage graphs. If several processes share the executable name, CPU and memory are combined and the first PID is followed by the number of additional matches. Click to start or restart it; right-click for explicit process controls.
+The card displays running or stopped state, the process PID, and rolling CPU and memory usage graphs. A full executable path matches only that executable; a basename-only command combines processes sharing that name and shows the first PID followed by the number of additional matches. Click to start or restart it; right-click for explicit process controls.
 
 ### Ping monitor
 
@@ -393,7 +393,7 @@ The card displays running or stopped state, the process PID, and rolling CPU and
 }
 ```
 
-Click the card to refresh the ping immediately.
+The card pings its target every 30 seconds. Click it to refresh the ping immediately.
 
 ### Ethernet activity
 

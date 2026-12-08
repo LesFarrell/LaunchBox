@@ -1024,10 +1024,10 @@ static const CardTypeOption g_card_types[] = {
     { L"Network Monitor", L"network" },
     { L"Ethernet Activity", L"ethernet" },
     { L"Wi-Fi Activity", L"wifi-activity" },
-    { L"Website Monitor", L"website" },
+    { L"Website Monitor (30s)", L"website" },
     { L"Application Monitor", L"process" },
     { L"General Status", L"status" },
-    { L"Ping Monitor", L"ping" },
+    { L"Ping Monitor (30s)", L"ping" },
     { L"GPU Monitor", L"gpu" },
     { L"Battery Status", L"battery" },
     { L"Wi-Fi Status", L"wifi" },
@@ -1080,7 +1080,7 @@ static void entry_form_update_type_help(EntryFormState *fs) {
     const wchar_t *help = L"Normal card: Command is the executable, document, or URI to launch.";
     if (_wcsicmp(type, L"website") == 0) {
         command_label = L"Website URL:";
-        help = L"Enter a full HTTP(S) URL. The card checks it every 60 seconds; click opens it.";
+        help = L"Enter a full HTTP(S) URL. The card checks it every 30 seconds; click opens it.";
     } else if (_wcsicmp(type, L"process") == 0) {
         command_label = L"Application:";
         help = L"Shows running state, PID, and CPU/RAM history for an executable. Click or right-click to start/restart it.";
