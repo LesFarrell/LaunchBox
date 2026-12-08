@@ -11,11 +11,13 @@ int main(void) {
     PROCESSENTRY32W process;
 
     normalize_process_target(L"  notepad.exe  ", normalized, ARRAY_COUNT(normalized));
-    if (wcscmp(normalized, L"notepad") != 0) return 1;
+    if (wcscmp(normalized, L"notepad") != 0 ||
+        process_target_requires_path_query(normalized)) return 1;
     normalize_process_target(L"bin\\worker.exe", normalized, ARRAY_COUNT(normalized));
     if (wcscmp(normalized, L"worker") != 0) return 1;
     normalize_process_target(L"\"C:\\Tools\\worker.exe\"", normalized, ARRAY_COUNT(normalized));
-    if (_wcsicmp(normalized, L"C:\\Tools\\worker.exe") != 0) return 1;
+    if (_wcsicmp(normalized, L"C:\\Tools\\worker.exe") != 0 ||
+        !process_target_requires_path_query(normalized)) return 1;
 
     memset(&process, 0, sizeof(process));
     process.dwSize = sizeof(process);

@@ -41,6 +41,10 @@ static bool process_target_is_path(const wchar_t *target) {
            (wcschr(target, L'\\') != NULL || wcschr(target, L'/') != NULL);
 }
 
+bool process_target_requires_path_query(const wchar_t *normalized_target) {
+    return process_target_is_path(normalized_target);
+}
+
 void normalize_process_target(const wchar_t *target, wchar_t *normalized,
                               size_t normalized_count) {
     wchar_t unquoted[MAX_PATH];
