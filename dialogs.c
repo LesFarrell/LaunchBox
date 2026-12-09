@@ -1,4 +1,5 @@
 #include "dialogs.h"
+#include "entry_kind.h"
 #include <windowsx.h>
 #include <commdlg.h>
 #include <mmsystem.h>
@@ -1011,40 +1012,8 @@ static void entry_form_create_category_combo(HWND hwnd, EntryFormState *fs, int 
     SetWindowTextW(fs->field_edits[FORM_CATEGORY_INDEX], fs->field_values[FORM_CATEGORY_INDEX]);
 }
 
-typedef struct {
-    const wchar_t *label;
-    const wchar_t *value;
-} CardTypeOption;
-
-static const CardTypeOption g_card_types[] = {
-    { L"Normal", L"" },
-    { L"CPU Monitor", L"cpu" },
-    { L"Memory Monitor", L"memory" },
-    { L"Disk Monitor", L"disk" },
-    { L"Network Monitor", L"network" },
-    { L"Ethernet Activity", L"ethernet" },
-    { L"Wi-Fi Activity", L"wifi-activity" },
-    { L"Website Monitor (30s)", L"website" },
-    { L"Application Monitor", L"process" },
-    { L"General Status", L"status" },
-    { L"Ping Monitor (30s)", L"ping" },
-    { L"GPU Monitor", L"gpu" },
-    { L"Battery Status", L"battery" },
-    { L"Wi-Fi Status", L"wifi" },
-    { L"Storage Free", L"storage" },
-    { L"Prompt Action", L"prompt" },
-    { L"Split Action", L"split" },
-    { L"Application Toggle", L"toggle-process" },
-    { L"Sound Only", L"sound" },
-};
-
 static bool entry_form_is_known_special_type(const wchar_t *card_type) {
-    size_t i;
-    if (!card_type || !card_type[0]) return false;
-    for (i = 1; i < ARRAYSIZE(g_card_types); ++i) {
-        if (_wcsicmp(card_type, g_card_types[i].value) == 0) return true;
-    }
-    return false;
+    return card_type_is_known_special(card_type);
 }
 
 static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int id, int x, int y, int w) {
@@ -1052,13 +1021,14 @@ static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int
     int selected = -1;
     HWND combo = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
-                                  x, y, w, FORM_FIELD_H * ((int)ARRAYSIZE(g_card_types) + 1),
+                                  x, y, w, FORM_FIELD_H * ((int)card_type_count() + 1),
                                   hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
     fs->field_edits[FORM_CARD_TYPE_INDEX] = combo;
     SendMessageW(combo, WM_SETFONT, (WPARAM)fs->font_label, TRUE);
-    for (i = 0; i < (int)ARRAYSIZE(g_card_types); ++i) {
-        ComboBox_AddString(combo, g_card_types[i].label);
-        if (_wcsicmp(fs->field_values[FORM_CARD_TYPE_INDEX], g_card_types[i].value) == 0) selected = i;
+    for (i = 0; i < (int)card_type_count(); ++i) {
+        const CardTypeDescriptor *type = card_type_at((size_t)i);
+        ComboBox_AddString(combo, type->label);
+        if (_wcsicmp(fs->field_values[FORM_CARD_TYPE_INDEX], type->value) == 0) selected = i;
     }
     if (selected < 0 && fs->field_values[FORM_CARD_TYPE_INDEX][0]) {
         selected = ComboBox_AddString(combo, fs->field_values[FORM_CARD_TYPE_INDEX]);
@@ -1068,8 +1038,8 @@ static void entry_form_create_card_type_combo(HWND hwnd, EntryFormState *fs, int
 
 static const wchar_t *entry_form_selected_card_type(const EntryFormState *fs) {
     int selected = ComboBox_GetCurSel(fs->field_edits[FORM_CARD_TYPE_INDEX]);
-    if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_types)) {
-        return g_card_types[selected].value;
+    if (selected >= 0 && selected < (int)card_type_count()) {
+        return card_type_at((size_t)selected)->value;
     }
     return L"";
 }
@@ -1159,7 +1129,7 @@ static void entry_form_layout_controls(HWND hwnd, EntryFormState *fs) {
         }
         if (!visible) continue;
         if (i == FORM_CARD_TYPE_INDEX) {
-            control_h = FORM_FIELD_H * ((int)ARRAYSIZE(g_card_types) + 1);
+            control_h = FORM_FIELD_H * ((int)card_type_count() + 1);
         } else if (i == FORM_CATEGORY_INDEX) {
             control_h = FORM_FIELD_H * 8;
         }
@@ -1440,8 +1410,9 @@ static bool entry_form_collect_values(EntryFormState *fs) {
     for (i = 0; i < FORM_FIELD_COUNT; ++i) {
         if (i == FORM_CARD_TYPE_INDEX) {
             int selected = ComboBox_GetCurSel(fs->field_edits[i]);
-            if (selected >= 0 && selected < (int)ARRAYSIZE(g_card_types)) {
-                wcscpy_s(fs->field_values[i], ARRAYSIZE(fs->field_values[i]), g_card_types[selected].value);
+            if (selected >= 0 && selected < (int)card_type_count()) {
+                wcscpy_s(fs->field_values[i], ARRAYSIZE(fs->field_values[i]),
+                          card_type_at((size_t)selected)->value);
             } else {
                 GetWindowTextW(fs->field_edits[i], fs->field_values[i], (int)ARRAYSIZE(fs->field_values[i]));
             }

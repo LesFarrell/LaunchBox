@@ -4,6 +4,13 @@
 
 int main(void) {
     Entry entry = {0};
+    const CardTypeDescriptor *type;
+    if (card_type_count() != 19) return 1;
+    type = card_type_at(1);
+    if (!type || type->kind != CARD_KIND_CPU || wcscmp(type->label, L"CPU Monitor") != 0) return 1;
+    if (card_kind_from_value(L"WIFI-ACTIVITY") != CARD_KIND_WIFI_ACTIVITY) return 1;
+    if (card_kind_from_value(L"events") != CARD_KIND_UNKNOWN) return 1;
+    if (!card_type_is_known_special(L"ping") || card_type_is_known_special(L"")) return 1;
     entry.card_type = L"CPU";
     if (!entry_is_monitor(&entry) || entry_is_live_card(&entry)) return 1;
     entry.card_type = L"ethernet";

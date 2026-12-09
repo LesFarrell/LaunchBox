@@ -39,11 +39,24 @@ Run the parser tests with warnings treated as errors, then build the executable:
 
 The output is `launchbox.exe` in the project folder.
 
+If the normal executable is running, provide a second argument to build a
+separately named executable without stopping it:
+
+```powershell
+.\build_launchbox.bat test launchbox-next.exe
+```
+
 ### Source layout
 
 - `launchbox.c` owns application startup, top-level state, layout, rendering, and Windows message routing.
 - `entry.c` owns `Entry`/`EntryList` allocation, cloning, appending, and cleanup.
-- `entry_kind.c` centralizes card-type classification used by rendering and behavior.
+- `entry_kind.c` owns the shared card-type catalogue and classification used by the editor, rendering, and behavior.
+- `batch_convert.c` converts the supported batch-file subset into PowerShell without depending on window state.
+- `layout.c` owns column sizing, scrollbar mapping, hit testing, and drag-target geometry.
+- `live_card_runtime.c` owns battery, Wi-Fi, ping, and storage card sampling and worker state.
+- `web_status_runtime.c` owns RSS and website-card state, background requests, refresh scheduling, and result application.
+- `monitor_state.c` samples CPU, memory, disk, network-interface, and GPU performance state.
+- `process_runtime.c` owns application-monitor discovery, sampling, histories, and cleanup.
 - `process_match.c` normalizes process targets and performs safe basename/full-path matching.
 - `path_utils.c` derives configuration, window-state, and scripts paths.
 - `web_client.c` owns WinHTTP feed downloads and website availability probes.
@@ -53,7 +66,7 @@ The output is `launchbox.exe` in the project folder.
 - `feed_parser.c` decodes RSS/Atom documents and extracts feed items.
 - `dialogs.c` implements palette-matched prompts, menus, messages, and the card editor.
 
-`build_launchbox.bat test` runs eight dedicated suites covering the entry model, card types, process matching, path derivation, HTTP validation, script I/O, feed parsing, and JSON before building the application.
+`build_launchbox.bat test` runs thirteen dedicated suites covering the entry model, card types, batch conversion, layout geometry, live-card, web-status, and process runtimes, process matching, path derivation, HTTP validation, script I/O, feed parsing, and JSON before building the application.
 
 ## Using the interface
 
