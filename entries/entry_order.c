@@ -1,10 +1,7 @@
 #include "entry_order.h"
+#include "entry_category.h"
 #include <stdlib.h>
 #include <wchar.h>
-
-static const wchar_t *entry_category_name(const Entry *entry) {
-    return (entry->category && entry->category[0]) ? entry->category : L"General";
-}
 
 static int compare_entries(const Entry *left, const Entry *right) {
     if (left->sort_order != right->sort_order) {

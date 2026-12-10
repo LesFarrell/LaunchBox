@@ -1,4 +1,5 @@
 #include "entry_import.h"
+#include "entry_category.h"
 
 #include "../script_io.h"
 #include "../script_store.h"
@@ -9,10 +10,6 @@
 #include <wchar.h>
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
-
-static const wchar_t *entry_category_name(const Entry *entry) {
-    return (entry->category && entry->category[0]) ? entry->category : L"General";
-}
 
 static wchar_t *duplicate_text(const wchar_t *text) {
     size_t length;

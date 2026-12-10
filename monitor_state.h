@@ -13,7 +13,7 @@
 #include <windows.h>
 #include <pdh.h>
 
-#define MONITOR_HISTORY 60
+#include "runtime/monitor_history.h"
 
 typedef struct {
     bool connected;

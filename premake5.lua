@@ -36,11 +36,29 @@ workspace "Launcher"
 local application_sources = {
     "launchbox.c",
     "entries/entry_order.c",
+    "entries/entry_category.c",
+    "entries/entry_transaction.c",
     "entries/category_model.c",
     "entries/entry_import.c",
+    "entries/input_template.c",
+    "entries/entry_editor_values.c",
     "runtime/running_tracker.c",
+    "runtime/elevated_script_pipe.c",
+    "runtime/launch_preparation.c",
+    "runtime/card_sound.c",
+    "runtime/entry_launcher.c",
+    "runtime/process_control.c",
+    "runtime/single_instance.c",
     "ui/icon_cache.c",
+    "ui/text_rendering.c",
+    "ui/monitor_graph.c",
+    "ui/modal_message_loop.c",
+    "ui/context_menu.c",
+    "ui/text_prompt_dialog.c",
+    "ui/message_dialog.c",
+    "ui/entry_editor_dialog.c",
     "config/config_file_io.c",
+    "config/default_config.c",
     "config/window_state.c",
     "batch_convert.c",
     "layout.c",
@@ -57,7 +75,6 @@ local application_sources = {
     "script_io.c",
     "script_store.c",
     "json.c",
-    "dialogs.c",
     "feed_parser.c"
 }
 
@@ -106,24 +123,81 @@ unit_test("entry_kind_tests", {
 })
 
 unit_test("entry_order_tests", {
-    "entries/entry_order_tests.c", "entries/entry_order.c"
+    "entries/entry_order_tests.c", "entries/entry_order.c",
+    "entries/entry_category.c", "entry.c"
+})
+
+unit_test("entry_category_tests", {
+    "entries/entry_category_tests.c", "entries/entry_category.c", "entry.c"
+})
+
+unit_test("entry_transaction_tests", {
+    "entries/entry_transaction_tests.c", "entries/entry_transaction.c",
+    "entries/category_model.c", "entries/entry_category.c", "entry.c"
 })
 
 unit_test("category_model_tests", {
-    "entries/category_model_tests.c", "entries/category_model.c"
+    "entries/category_model_tests.c", "entries/category_model.c",
+    "entries/entry_category.c", "entry.c"
 })
 
 unit_test("entry_import_tests", {
-    "entries/entry_import_tests.c", "entries/entry_import.c", "script_store.c",
-    "script_io.c", "batch_convert.c", "entry.c"
+    "entries/entry_import_tests.c", "entries/entry_import.c",
+    "entries/entry_category.c", "script_store.c", "script_io.c",
+    "batch_convert.c", "entry.c"
 })
 
 unit_test("running_tracker_tests", {
     "runtime/running_tracker_tests.c", "runtime/running_tracker.c"
 })
 
+unit_test("input_template_tests", {
+    "entries/input_template_tests.c", "entries/input_template.c"
+})
+
+unit_test("entry_editor_values_tests", {
+    "entries/entry_editor_values_tests.c", "entries/entry_editor_values.c",
+    "entry.c", "entry_kind.c"
+})
+
+unit_test("text_rendering_tests", {
+    "ui/text_rendering_tests.c", "ui/text_rendering.c"
+})
+
+unit_test("monitor_graph_tests", {
+    "ui/monitor_graph_tests.c", "ui/monitor_graph.c"
+})
+
+unit_test("elevated_script_pipe_tests", {
+    "runtime/elevated_script_pipe_tests.c", "runtime/elevated_script_pipe.c"
+})
+
+unit_test("launch_preparation_tests", {
+    "runtime/launch_preparation_tests.c", "runtime/launch_preparation.c",
+    "script_io.c", "script_store.c"
+})
+
+unit_test("card_sound_tests", {
+    "runtime/card_sound_tests.c", "runtime/card_sound.c"
+})
+
+project "card_sound_tests"
+    links { "shlwapi", "winmm" }
+
+unit_test("single_instance_tests", {
+    "runtime/single_instance_tests.c", "runtime/single_instance.c"
+})
+
+project "single_instance_tests"
+    links { "user32" }
+
 unit_test("config_file_io_tests", {
     "config/config_file_io_tests.c", "config/config_file_io.c"
+})
+
+unit_test("default_config_tests", {
+    "config/default_config_tests.c", "config/default_config.c",
+    "config/config_file_io.c"
 })
 
 unit_test("window_state_tests", {

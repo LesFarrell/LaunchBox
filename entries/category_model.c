@@ -1,12 +1,9 @@
 #include "category_model.h"
+#include "entry_category.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-
-static const wchar_t *entry_category_name(const Entry *entry) {
-    return (entry->category && entry->category[0]) ? entry->category : L"General";
-}
 
 static wchar_t *duplicate_name(const wchar_t *name) {
     size_t length = wcslen(name);

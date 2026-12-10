@@ -46,7 +46,7 @@ premake5 vs2022
 ```
 
 The generated solution is `build/premake/Launcher.sln`. It contains the
-`launchbox` application and all nineteen unit-test projects. Premake build
+`launchbox` application and all unit-test projects. Premake build
 artifacts other than `launchbox.exe` stay under `build/`.
 
 If the normal executable is running, provide a second argument to build a
@@ -60,9 +60,16 @@ separately named executable without stopping it:
 
 - `launchbox.c` is the composition root and owns application startup, top-level state, rendering, and Windows message routing.
 - `entries/entry_order.c` owns category filtering and deterministic card ordering without global sort state.
+- `entries/entry_category.c` owns the default-category rule, category assignment and reassignment, and default cards for newly created categories.
+- `entries/entry_transaction.c` owns deep entry/category snapshots and rollback ownership transfer for config edits.
 - `entries/category_model.c` owns category discovery, ordering, cloning, movement, and presentation-state preservation.
 - `entries/entry_import.c` constructs cards from dropped executables, PowerShell scripts, and converted batch files.
 - `runtime/running_tracker.c` owns the reference-counted set of currently running card launches.
+- `runtime/launch_preparation.c` builds launch command lines and PowerShell arguments, loads script text, and resolves explicit working directories.
+- `runtime/entry_launcher.c` owns asynchronous process and PowerShell execution and reports lifecycle events through an injected callback.
+- `runtime/card_sound.c` resolves configured sound paths and plays card and launch-result sounds.
+- `runtime/single_instance.c` owns the per-executable mutex and activation of an existing Launcher window.
+- `config/default_config.c` creates the initial JSON config without overwriting an existing file.
 - `ui/icon_cache.c` owns cached shell icons and their lifetime.
 - `config/config_file_io.c` owns bounded UTF-8 reads and atomic configuration-file replacement.
 - `config/window_state.c` owns the Unicode INI file and persisted window, sound, font, and category presentation settings.
