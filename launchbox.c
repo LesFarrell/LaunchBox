@@ -91,6 +91,8 @@ static const wchar_t APP_WINDOW_TITLE[] = L"LaunchBox";
 #define DRAG_SCROLL_EDGE 48
 #define DRAG_SCROLL_MIN_STEP 4
 #define DRAG_SCROLL_MAX_STEP 24
+#define STARTUP_TIMER_ID 5
+#define STARTUP_DEFER_MS 1
 
 typedef struct {
     wchar_t *title;
@@ -136,6 +138,13 @@ enum {
     CATEGORY_FONT_H_DEFAULT = 18,
     CATEGORY_FONT_H_MIN = 8,
     CATEGORY_FONT_H_MAX = 48
+};
+
+enum {
+    STARTUP_STAGE_SYSTEM_MONITOR,
+    STARTUP_STAGE_PROCESS_MONITOR,
+    STARTUP_STAGE_LIVE_CARDS,
+    STARTUP_STAGE_COMPLETE
 };
 
 typedef struct {
@@ -214,6 +223,7 @@ typedef struct {
     LiveCardRuntime live_card_runtime;
     WebStatusRuntime web_status_runtime;
     bool sounds_muted;
+    int startup_stage;
     FooterButton btn_new_category;
     FooterButton btn_new_card;
     FooterButton btn_collapse_all;
@@ -3366,6 +3376,26 @@ static LRESULT handle_timer(HWND hwnd, AppState *app, WPARAM wParam, LPARAM lPar
         }
         return 0;
     }
+    if (wParam == STARTUP_TIMER_ID) {
+        KillTimer(hwnd, STARTUP_TIMER_ID);
+        if (app->startup_stage == STARTUP_STAGE_SYSTEM_MONITOR) {
+            monitor_state_init(&app->monitor);
+            app->startup_stage = STARTUP_STAGE_PROCESS_MONITOR;
+        } else if (app->startup_stage == STARTUP_STAGE_PROCESS_MONITOR) {
+            sample_process_states(app);
+            app->startup_stage = STARTUP_STAGE_LIVE_CARDS;
+        } else if (app->startup_stage == STARTUP_STAGE_LIVE_CARDS) {
+            sample_live_card_states(app);
+            web_status_runtime_start_all(&app->web_status_runtime, &app->entries);
+            app->startup_stage = STARTUP_STAGE_COMPLETE;
+            SetTimer(hwnd, MONITOR_TIMER_ID, MONITOR_SAMPLE_MS, NULL);
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        if (app->startup_stage != STARTUP_STAGE_COMPLETE) {
+            SetTimer(hwnd, STARTUP_TIMER_ID, STARTUP_DEFER_MS, NULL);
+        }
+        return 0;
+    }
     if (wParam == RSS_CYCLE_TIMER_ID) {
         web_status_runtime_tick(&app->web_status_runtime, &app->entries,
                                 RSS_REFRESH_CYCLES, WEBSITE_REFRESH_CYCLES);
@@ -3588,6 +3618,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             KillTimer(hwnd, RSS_CYCLE_TIMER_ID);
             KillTimer(hwnd, MONITOR_TIMER_ID);
             KillTimer(hwnd, DRAG_SCROLL_TIMER_ID);
+            KillTimer(hwnd, STARTUP_TIMER_ID);
             if (!IsIconic(hwnd) && !IsZoomed(hwnd)) {
                 save_window_size(app);
             }
@@ -3699,6 +3730,8 @@ static void save_window_size(const AppState *app) {
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show_cmd) {
     WNDCLASSEXW wc;
     MSG msg;
+    int initial_window_w;
+    int initial_window_h;
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     (void)prev;
@@ -3762,16 +3795,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     }
 
     if (!load_entries(&g_app, g_app.config_path)) return 1;
-    monitor_state_init(&g_app.monitor);
-    sample_process_states(&g_app);
+    g_app.form_w = 3 * CARD_W + 2 * GRID_GAP + MARGIN * 2;
+    g_app.form_h = HEADER_H +
+                   (4 * CARD_H_MIN + 3 * GRID_GAP + MARGIN * 2) +
+                   FOOTER_H + 8;
     init_fonts_brushes(&g_app);
-    recalc_layout(&g_app,
-                  3 * CARD_W + 2 * GRID_GAP + MARGIN * 2,
-                  HEADER_H + (4 * CARD_H_MIN + 3 * GRID_GAP + MARGIN * 2) + FOOTER_H + 8);
     load_persisted_window_size(&g_app);
     load_persisted_category_states(&g_app);
     load_persisted_category_colors(&g_app);
-    recalc_layout(&g_app, g_app.form_w, g_app.form_h);
+    get_window_client_from_client_size(g_app.form_w, g_app.form_h,
+                                       &initial_window_w, &initial_window_h);
 
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -3787,7 +3820,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     g_app.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wc.lpszClassName, APP_WINDOW_TITLE,
                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME |
                                  WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
-                                 CW_USEDEFAULT, CW_USEDEFAULT, g_app.form_w, g_app.form_h,
+                                 CW_USEDEFAULT, CW_USEDEFAULT,
+                                 initial_window_w, initial_window_h,
                                  NULL, NULL, instance, NULL);
     if (!g_app.hwnd) return 1;
 
@@ -3803,14 +3837,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
         return 1;
     }
 
-    SetTimer(g_app.hwnd, RSS_CYCLE_TIMER_ID, RSS_CYCLE_MS, NULL);
-    SetTimer(g_app.hwnd, MONITOR_TIMER_ID, MONITOR_SAMPLE_MS, NULL);
-    sample_live_card_states(&g_app);
-    web_status_runtime_start_all(&g_app.web_status_runtime, &g_app.entries);
-
     update_window_size_and_position(&g_app);
     ShowWindow(g_app.hwnd, show_cmd ? show_cmd : SW_SHOWNORMAL);
     UpdateWindow(g_app.hwnd);
+    SetTimer(g_app.hwnd, RSS_CYCLE_TIMER_ID, RSS_CYCLE_MS, NULL);
+    SetTimer(g_app.hwnd, STARTUP_TIMER_ID, STARTUP_DEFER_MS, NULL);
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
