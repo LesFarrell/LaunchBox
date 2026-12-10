@@ -1,8 +1,13 @@
 #include "script_io.h"
 
 #include <windows.h>
+#include <objbase.h>
 #include <stdlib.h>
 #include <string.h>
+
+#pragma comment(lib, "ole32.lib")
+
+#define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 static wchar_t *duplicate_empty_text(void) {
     return (wchar_t *)calloc(1, sizeof(wchar_t));
@@ -115,4 +120,120 @@ cleanup:
         free(lines);
     }
     return ok;
+}
+
+static bool write_all(HANDLE file, const void *data, size_t size) {
+    const unsigned char *cursor = (const unsigned char *)data;
+    while (size > 0) {
+        DWORD chunk = size > MAXDWORD ? MAXDWORD : (DWORD)size;
+        DWORD written = 0;
+        if (!WriteFile(file, cursor, chunk, &written, NULL) || written == 0) return false;
+        cursor += written;
+        size -= written;
+    }
+    return true;
+}
+
+static bool write_lines_to_handle(HANDLE file, wchar_t *const *lines, int count) {
+    static const unsigned char utf8_bom[3] = {0xEF, 0xBB, 0xBF};
+    int index;
+    if (count < 0 || (count > 0 && !lines)) return false;
+    if (!write_all(file, utf8_bom, sizeof(utf8_bom))) return false;
+    for (index = 0; index < count; ++index) {
+        const wchar_t *line = lines[index];
+        int wide_length;
+        int utf8_length;
+        char *utf8_line;
+        if (!line) return false;
+        wide_length = (int)wcslen(line);
+        utf8_length = wide_length > 0
+            ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, line, wide_length,
+                                  NULL, 0, NULL, NULL)
+            : 0;
+        if (wide_length > 0 && utf8_length <= 0) return false;
+        utf8_line = (char *)malloc((size_t)utf8_length + 2);
+        if (!utf8_line) return false;
+        if (wide_length > 0 &&
+            WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, line, wide_length,
+                                utf8_line, utf8_length, NULL, NULL) != utf8_length) {
+            free(utf8_line);
+            return false;
+        }
+        utf8_line[utf8_length] = '\r';
+        utf8_line[utf8_length + 1] = '\n';
+        if (!write_all(file, utf8_line, (size_t)utf8_length + 2)) {
+            free(utf8_line);
+            return false;
+        }
+        free(utf8_line);
+    }
+    return FlushFileBuffers(file) != FALSE;
+}
+
+static bool parent_directory(const wchar_t *path, wchar_t *directory, size_t count) {
+    wchar_t *slash;
+    if (wcscpy_s(directory, count, path) != 0) return false;
+    slash = wcsrchr(directory, L'\\');
+    if (!slash) slash = wcsrchr(directory, L'/');
+    if (slash) {
+        *slash = L'\0';
+        if (!directory[0]) wcscpy_s(directory, count, L"\\");
+    } else {
+        wcscpy_s(directory, count, L".");
+    }
+    return true;
+}
+
+bool write_script_file_lines(const wchar_t *path, wchar_t *const *lines, int count) {
+    wchar_t directory[MAX_PATH];
+    wchar_t temp_path[MAX_PATH];
+    HANDLE file;
+    bool ok;
+    if (!path || !parent_directory(path, directory, ARRAY_COUNT(directory)) ||
+        !GetTempFileNameW(directory, L"lbx", 0, temp_path)) return false;
+    file = CreateFileW(temp_path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DeleteFileW(temp_path);
+        return false;
+    }
+    ok = write_lines_to_handle(file, lines, count);
+    if (!CloseHandle(file)) ok = false;
+    if (ok) {
+        ok = MoveFileExW(temp_path, path,
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    }
+    if (!ok) DeleteFileW(temp_path);
+    return ok;
+}
+
+wchar_t *write_script_temp_file_lines(wchar_t *const *lines, int count) {
+    wchar_t temp_directory[MAX_PATH];
+    wchar_t temp_path[MAX_PATH];
+    wchar_t guid_text[40];
+    wchar_t *result;
+    HANDLE file;
+    bool ok;
+    GUID guid;
+    size_t length;
+
+    if (!GetTempPathW(ARRAY_COUNT(temp_directory), temp_directory) ||
+        CoCreateGuid(&guid) != S_OK ||
+        StringFromGUID2(&guid, guid_text, ARRAY_COUNT(guid_text)) <= 0 ||
+        swprintf_s(temp_path, ARRAY_COUNT(temp_path), L"%lslbx-%ls.ps1",
+                   temp_directory, guid_text) < 0) return NULL;
+    file = CreateFileW(temp_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                       NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (file == INVALID_HANDLE_VALUE) return NULL;
+    ok = write_lines_to_handle(file, lines, count);
+    if (!CloseHandle(file)) ok = false;
+    if (!ok) {
+        DeleteFileW(temp_path);
+        return NULL;
+    }
+    length = wcslen(temp_path);
+    result = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
+    if (result) memcpy(result, temp_path, (length + 1) * sizeof(wchar_t));
+    if (!result) DeleteFileW(temp_path);
+    return result;
 }

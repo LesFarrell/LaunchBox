@@ -51,4 +51,7 @@ bool entry_list_clone(EntryList *dst, const EntryList *src);
    or NULL on failure with the source unchanged. */
 Entry *entry_list_append(EntryList *list, Entry *entry);
 
+/* Removes and frees one entry, preserving the order of the remaining items. */
+bool entry_list_remove_at(EntryList *list, int index);
+
 #endif

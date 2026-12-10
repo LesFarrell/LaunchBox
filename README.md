@@ -39,6 +39,16 @@ Run the parser tests with warnings treated as errors, then build the executable:
 
 The output is `launchbox.exe` in the project folder.
 
+To generate a Visual Studio 2022 solution with Premake 5:
+
+```powershell
+premake5 vs2022
+```
+
+The generated solution is `build/premake/Launcher.sln`. It contains the
+`launchbox` application and all nineteen unit-test projects. Premake build
+artifacts other than `launchbox.exe` stay under `build/`.
+
 If the normal executable is running, provide a second argument to build a
 separately named executable without stopping it:
 
@@ -48,8 +58,15 @@ separately named executable without stopping it:
 
 ### Source layout
 
-- `launchbox.c` owns application startup, top-level state, layout, rendering, and Windows message routing.
-- `entry.c` owns `Entry`/`EntryList` allocation, cloning, appending, and cleanup.
+- `launchbox.c` is the composition root and owns application startup, top-level state, rendering, and Windows message routing.
+- `entries/entry_order.c` owns category filtering and deterministic card ordering without global sort state.
+- `entries/category_model.c` owns category discovery, ordering, cloning, movement, and presentation-state preservation.
+- `entries/entry_import.c` constructs cards from dropped executables, PowerShell scripts, and converted batch files.
+- `runtime/running_tracker.c` owns the reference-counted set of currently running card launches.
+- `ui/icon_cache.c` owns cached shell icons and their lifetime.
+- `config/config_file_io.c` owns bounded UTF-8 reads and atomic configuration-file replacement.
+- `config/window_state.c` owns the Unicode INI file and persisted window, sound, font, and category presentation settings.
+- `entry.c` owns `Entry`/`EntryList` allocation, cloning, appending, removal, and cleanup.
 - `entry_kind.c` owns the shared card-type catalogue and classification used by the editor, rendering, and behavior.
 - `batch_convert.c` converts the supported batch-file subset into PowerShell without depending on window state.
 - `layout.c` owns column sizing, scrollbar mapping, hit testing, and drag-target geometry.
@@ -60,13 +77,14 @@ separately named executable without stopping it:
 - `process_match.c` normalizes process targets and performs safe basename/full-path matching.
 - `path_utils.c` derives configuration, window-state, and scripts paths.
 - `web_client.c` owns WinHTTP feed downloads and website availability probes.
-- `json.c` loads and atomically saves configuration data.
+- `json.c` parses and serializes the configuration format without owning filesystem operations.
 - `palette.c` defines the built-in colour defaults.
-- `script_io.c` decodes UTF-8/UTF-16 script files into lines.
+- `script_io.c` decodes script files and atomically writes UTF-8 or temporary PowerShell scripts.
+- `script_store.c` owns relocatable script-folder paths and collision-free stored script names.
 - `feed_parser.c` decodes RSS/Atom documents and extracts feed items.
 - `dialogs.c` implements palette-matched prompts, menus, messages, and the card editor.
 
-`build_launchbox.bat test` runs thirteen dedicated suites covering the entry model, card types, batch conversion, layout geometry, live-card, web-status, and process runtimes, process matching, path derivation, HTTP validation, script I/O, feed parsing, and JSON before building the application.
+`build_launchbox.bat test` runs nineteen dedicated suites covering the entry and category models, dropped-file imports, card types, entry ordering, running-launch tracking, configuration and window-state file I/O, batch conversion, layout geometry, live-card, web-status, and process runtimes, process matching, path derivation, HTTP validation, script I/O, feed parsing, and JSON before building the application.
 
 ## Using the interface
 

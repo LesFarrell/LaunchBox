@@ -1,4 +1,5 @@
 launchbox.json
 launchbox.exe
 *.exe
+/build/
 

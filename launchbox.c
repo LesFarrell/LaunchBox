@@ -26,6 +26,13 @@
 #include "layout.h"
 #include "live_card_runtime.h"
 #include "web_status_runtime.h"
+#include "entries/entry_order.h"
+#include "entries/category_model.h"
+#include "entries/entry_import.h"
+#include "runtime/running_tracker.h"
+#include "ui/icon_cache.h"
+#include "config/window_state.h"
+#include "script_store.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -77,17 +84,6 @@ typedef struct {
     wchar_t *title;
     wchar_t *category;
 } RunNotify;
-
-typedef struct {
-    wchar_t *title;
-    wchar_t *category;
-    int instances;
-} RunningMark;
-
-typedef struct {
-    wchar_t *key;
-    HICON icon;
-} IconCacheItem;
 
 enum {
     CARD_W = 280,
@@ -205,12 +201,8 @@ typedef struct {
     bool search_active;
     wchar_t search_text[128];
     int search_match_card;
-    RunningMark *running;
-    int running_count;
-    int running_capacity;
-    IconCacheItem *icon_cache;
-    int icon_cache_count;
-    int icon_cache_capacity;
+    RunningTracker running_tracker;
+    IconCache icon_cache;
     MonitorState monitor;
     ProcessRuntime process_runtime;
     LiveCardRuntime live_card_runtime;
@@ -255,7 +247,6 @@ static void recalc_layout(AppState *app, int client_w, int client_h);
 static uint32_t hash_wstr_ci(const wchar_t *text);
 static bool acquire_single_instance(AppState *app);
 static void activate_existing_instance(void);
-static bool ensure_unicode_ini_file(const wchar_t *path);
 static void save_window_size(const AppState *app);
 static void free_categories(AppState *app);
 static bool sync_categories(AppState *app);
@@ -264,7 +255,6 @@ static void load_persisted_category_states(AppState *app);
 static bool text_fits_rect(HDC hdc, const wchar_t *text, RECT rect, HFONT font, UINT format);
 static void trim_text_to_rect(HDC hdc, const wchar_t *src, wchar_t *dst, size_t dst_count, RECT rect, HFONT font, UINT format);
 static void handle_dropped_files(AppState *app, HDROP hdrop);
-static bool resolve_script_file_path(const AppState *app, const wchar_t *script_file, wchar_t *out, size_t out_count);
 static void move_entry_to_category(AppState *app, int entry_index, const wchar_t *category_name);
 static void reorder_entry_within_category(AppState *app, int dragged_index, int target_index, bool insert_after);
 static int find_nearest_card_in_category(const AppState *app, int category_index, int exclude_index,
@@ -342,31 +332,8 @@ static const wchar_t *entry_category_name(const Entry *entry) {
     return (entry->category && entry->category[0]) ? entry->category : L"General";
 }
 
-static AppState *g_sort_app_ctx;
-
-static int compare_entry_index_by_order(const void *a, const void *b) {
-    int ia = *(const int *)a;
-    int ib = *(const int *)b;
-    const Entry *ea = &g_sort_app_ctx->entries.items[ia];
-    const Entry *eb = &g_sort_app_ctx->entries.items[ib];
-    if (ea->sort_order != eb->sort_order) {
-        if (ea->sort_order < 0) return 1;
-        if (eb->sort_order < 0) return -1;
-        return (ea->sort_order < eb->sort_order) ? -1 : 1;
-    }
-    return _wcsicmp(ea->title ? ea->title : L"", eb->title ? eb->title : L"");
-}
-
 static int collect_category_entry_indices(AppState *app, const wchar_t *category_name, int *out_indices) {
-    int count = 0;
-    int j;
-    for (j = 0; j < app->entries.count; ++j) {
-        if (wcscmp(entry_category_name(&app->entries.items[j]), category_name) != 0) continue;
-        out_indices[count++] = j;
-    }
-    g_sort_app_ctx = app;
-    qsort(out_indices, (size_t)count, sizeof(int), compare_entry_index_by_order);
-    return count;
+    return entry_order_collect_category_indices(&app->entries, category_name, out_indices);
 }
 
 static int clamp_i(int value, int min_value, int max_value) {
@@ -439,11 +406,7 @@ static int calculate_card_height(AppState *app, HDC hdc, const Entry *entry) {
 }
 
 static int find_category_index(const AppState *app, const wchar_t *name) {
-    int i;
-    for (i = 0; i < app->category_count; ++i) {
-        if (wcscmp(app->categories[i].name, name) == 0) return i;
-    }
-    return -1;
+    return category_model_find(app->categories, app->category_count, name);
 }
 
 static void sample_timed_monitor_cards(AppState *app) {
@@ -482,91 +445,21 @@ static void invalidate_visible_monitor_cards(AppState *app) {
 }
 
 static void free_categories(AppState *app) {
-    int i;
-    for (i = 0; i < app->category_count; ++i) {
-        free(app->categories[i].name);
-    }
-    free(app->categories);
-    app->categories = NULL;
-    app->category_count = 0;
-}
-
-static bool reorder_categories_like_existing(const AppState *app, CategoryVisual *categories, int category_count) {
-    CategoryVisual *ordered;
-    bool *used;
-    int out = 0;
-    int i;
-    if (!app || !app->categories || app->category_count <= 0 || category_count <= 1) return true;
-    ordered = (CategoryVisual *)calloc((size_t)category_count, sizeof(CategoryVisual));
-    used = (bool *)calloc((size_t)category_count, sizeof(bool));
-    if (!ordered || !used) {
-        free(ordered);
-        free(used);
-        return false;
-    }
-    for (i = 0; i < app->category_count; ++i) {
-        int j;
-        for (j = 0; j < category_count; ++j) {
-            if (used[j]) continue;
-            if (wcscmp(app->categories[i].name, categories[j].name) != 0) continue;
-            ordered[out++] = categories[j];
-            used[j] = true;
-            break;
-        }
-    }
-    for (i = 0; i < category_count; ++i) {
-        if (used[i]) continue;
-        ordered[out++] = categories[i];
-    }
-    memcpy(categories, ordered, (size_t)category_count * sizeof(CategoryVisual));
-    free(ordered);
-    free(used);
-    return true;
+    category_model_cleanup(&app->categories, &app->category_count);
 }
 
 static void reorder_categories_from_ini(AppState *app) {
-    CategoryVisual *ordered;
-    bool *used;
-    int out = 0;
+    int *saved_orders;
     int i;
     if (!app || !app->state_path[0] || app->category_count <= 1) return;
-    ordered = (CategoryVisual *)calloc((size_t)app->category_count, sizeof(CategoryVisual));
-    used = (bool *)calloc((size_t)app->category_count, sizeof(bool));
-    if (!ordered || !used) {
-        free(ordered);
-        free(used);
-        return;
-    }
+    saved_orders = (int *)calloc((size_t)app->category_count, sizeof(int));
+    if (!saved_orders) return;
     for (i = 0; i < app->category_count; ++i) {
-        int j;
-        for (j = 0; j < app->category_count; ++j) {
-            int order;
-            if (used[j]) continue;
-            order = (int)GetPrivateProfileIntW(L"category_order", app->categories[j].name, -1, app->state_path);
-            if (order != i) continue;
-            ordered[out++] = app->categories[j];
-            used[j] = true;
-            break;
-        }
+        saved_orders[i] = window_state_load_category_order(
+            app->state_path, app->categories[i].name);
     }
-    for (i = 0; i < app->category_count; ++i) {
-        if (used[i]) continue;
-        ordered[out++] = app->categories[i];
-    }
-    memcpy(app->categories, ordered, (size_t)app->category_count * sizeof(CategoryVisual));
-    free(ordered);
-    free(used);
-}
-
-static int move_category(AppState *app, int index, int direction) {
-    int target = index + direction;
-    CategoryVisual tmp;
-    if (!app || index < 0 || index >= app->category_count) return index;
-    if (target < 0 || target >= app->category_count) return index;
-    tmp = app->categories[index];
-    app->categories[index] = app->categories[target];
-    app->categories[target] = tmp;
-    return target;
+    category_model_reorder_saved(app->categories, app->category_count, saved_orders);
+    free(saved_orders);
 }
 
 static int maybe_drag_category(AppState *app, int mouse_y_client) {
@@ -579,13 +472,15 @@ static int maybe_drag_category(AppState *app, int mouse_y_client) {
     while (current > 0) {
         int prev_mid = (app->categories[current - 1].rect.top + app->categories[current - 1].rect.bottom) / 2;
         if (mouse_y_content >= prev_mid) break;
-        current = move_category(app, current, -1);
+        current = category_model_move(app->categories, app->category_count,
+                                      current, -1);
         moved = true;
     }
     while (current + 1 < app->category_count) {
         int next_mid = (app->categories[current + 1].rect.top + app->categories[current + 1].rect.bottom) / 2;
         if (mouse_y_content <= next_mid) break;
-        current = move_category(app, current, 1);
+        current = category_model_move(app->categories, app->category_count,
+                                      current, 1);
         moved = true;
     }
     if (!moved) return -1;
@@ -634,54 +529,13 @@ static bool acquire_single_instance(AppState *app) {
 }
 
 static bool sync_categories(AppState *app) {
-    CategoryVisual *new_categories = NULL;
-    int new_count = 0;
-    int i;
-    for (i = 0; i < app->entries.count; ++i) {
-        const wchar_t *name = entry_category_name(&app->entries.items[i]);
-        int existing = -1;
-        int j;
-        for (j = 0; j < new_count; ++j) {
-            if (wcscmp(new_categories[j].name, name) == 0) {
-                existing = j;
-                break;
-            }
-        }
-        if (existing >= 0) continue;
-        {
-            CategoryVisual cat = {0};
-            CategoryVisual *grown;
-            int old_index = find_category_index(app, name);
-            cat.name = wcsdup_local(name);
-            if (!cat.name) goto fail;
-            cat.collapsed = (old_index >= 0) ? app->categories[old_index].collapsed : false;
-            cat.has_color = (old_index >= 0) ? app->categories[old_index].has_color : false;
-            cat.color = (old_index >= 0) ? app->categories[old_index].color : 0;
-            grown = (CategoryVisual *)realloc(new_categories, (size_t)(new_count + 1) * sizeof(CategoryVisual));
-            if (!grown) {
-                free(cat.name);
-                goto fail;
-            }
-            new_categories = grown;
-            new_categories[new_count++] = cat;
-        }
-    }
-    if (!reorder_categories_like_existing(app, new_categories, new_count)) goto fail;
-    free_categories(app);
-    app->categories = new_categories;
-    app->category_count = new_count;
+    if (!category_model_sync(&app->categories, &app->category_count,
+                             &app->entries)) return false;
     app->hover_category = -1;
     app->pressed_category = -1;
     app->category_dragging = false;
     refresh_category_combo(app);
     return true;
-
-fail:
-    if (new_categories) {
-        for (i = 0; i < new_count; ++i) free(new_categories[i].name);
-    }
-    free(new_categories);
-    return false;
 }
 
 static void refresh_category_combo(AppState *app) {
@@ -1047,11 +901,8 @@ static void reconcile_background_states(AppState *app) {
 }
 
 static void discard_entry_transaction(EntryTransaction *backup) {
-    int i;
     free_entries(&backup->entries);
-    for (i = 0; i < backup->category_count; ++i) free(backup->categories[i].name);
-    free(backup->categories);
-    memset(backup, 0, sizeof(*backup));
+    category_model_cleanup(&backup->categories, &backup->category_count);
 }
 
 static void discard_pending_script_edit(PendingScriptEdit *pending) {
@@ -1062,19 +913,9 @@ static void discard_pending_script_edit(PendingScriptEdit *pending) {
 }
 
 static bool begin_entry_transaction(AppState *app, EntryTransaction *backup) {
-    int i;
     if (!entry_list_clone(&backup->entries, &app->entries)) goto failed;
-    if (app->category_count > 0) {
-        backup->categories = (CategoryVisual *)calloc((size_t)app->category_count,
-                                                       sizeof(CategoryVisual));
-        if (!backup->categories) goto failed;
-    }
-    for (i = 0; i < app->category_count; ++i) {
-        backup->categories[i] = app->categories[i];
-        backup->categories[i].name = wcsdup_local(app->categories[i].name);
-        if (!backup->categories[i].name) goto failed;
-        backup->category_count++;
-    }
+    if (!category_model_clone(&backup->categories, &backup->category_count,
+                              app->categories, app->category_count)) goto failed;
     return true;
 
 failed:
@@ -1120,196 +961,6 @@ static bool commit_entry_transaction(AppState *app, EntryTransaction *backup) {
     return true;
 }
 
-static bool write_all_bytes(HANDLE file, const void *data, size_t size) {
-    const unsigned char *cursor = (const unsigned char *)data;
-    while (size > 0) {
-        DWORD chunk = size > MAXDWORD ? MAXDWORD : (DWORD)size;
-        DWORD written = 0;
-        if (!WriteFile(file, cursor, chunk, &written, NULL) || written == 0) return false;
-        cursor += written;
-        size -= written;
-    }
-    return true;
-}
-
-static bool ensure_unicode_ini_file(const wchar_t *path) {
-    static const unsigned char utf16le_bom[2] = { 0xFF, 0xFE };
-    HANDLE input = INVALID_HANDLE_VALUE;
-    HANDLE output = INVALID_HANDLE_VALUE;
-    LARGE_INTEGER file_size;
-    unsigned char *bytes = NULL;
-    wchar_t *wide = NULL;
-    wchar_t directory[MAX_PATH];
-    wchar_t temp_path[MAX_PATH];
-    DWORD read = 0;
-    size_t offset = 0;
-    int wide_count = 0;
-    bool use_utf8 = true;
-    bool ok = false;
-
-    input = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL, NULL);
-    if (input == INVALID_HANDLE_VALUE) {
-        if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
-        output = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                             FILE_ATTRIBUTE_NORMAL, NULL);
-        if (output == INVALID_HANDLE_VALUE) return false;
-        ok = write_all_bytes(output, utf16le_bom, sizeof(utf16le_bom)) &&
-             FlushFileBuffers(output);
-        if (!CloseHandle(output)) ok = false;
-        return ok;
-    }
-    if (!GetFileSizeEx(input, &file_size) || file_size.QuadPart < 0 ||
-        file_size.QuadPart > 1024 * 1024) goto cleanup;
-    bytes = (unsigned char *)malloc((size_t)file_size.QuadPart + 1);
-    if (!bytes) goto cleanup;
-    if (file_size.QuadPart > 0 &&
-        (!ReadFile(input, bytes, (DWORD)file_size.QuadPart, &read, NULL) ||
-         read != (DWORD)file_size.QuadPart)) goto cleanup;
-    CloseHandle(input);
-    input = INVALID_HANDLE_VALUE;
-    if (read >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
-        ok = true;
-        goto cleanup;
-    }
-    if (read >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) offset = 3;
-    if ((size_t)read > offset) {
-        wide_count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                         (const char *)bytes + offset,
-                                         (int)((size_t)read - offset), NULL, 0);
-        if (wide_count <= 0) {
-            wide_count = MultiByteToWideChar(CP_ACP, 0, (const char *)bytes,
-                                             (int)read, NULL, 0);
-            offset = 0;
-            use_utf8 = false;
-        }
-        if (wide_count <= 0) goto cleanup;
-        wide = (wchar_t *)malloc((size_t)wide_count * sizeof(wchar_t));
-        if (!wide) goto cleanup;
-        if (MultiByteToWideChar(use_utf8 ? CP_UTF8 : CP_ACP,
-                                use_utf8 ? MB_ERR_INVALID_CHARS : 0,
-                                (const char *)bytes + offset,
-                                (int)((size_t)read - offset), wide, wide_count) != wide_count) goto cleanup;
-    }
-    wcscpy_s(directory, ARRAY_COUNT(directory), path);
-    PathRemoveFileSpecW(directory);
-    if (!directory[0]) wcscpy_s(directory, ARRAY_COUNT(directory), L".");
-    if (!GetTempFileNameW(directory, L"lbx", 0, temp_path)) goto cleanup;
-    output = CreateFileW(temp_path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING,
-                         FILE_ATTRIBUTE_NORMAL, NULL);
-    if (output == INVALID_HANDLE_VALUE) {
-        DeleteFileW(temp_path);
-        goto cleanup;
-    }
-    ok = write_all_bytes(output, utf16le_bom, sizeof(utf16le_bom)) &&
-         (wide_count == 0 || write_all_bytes(output, wide,
-                                              (size_t)wide_count * sizeof(wchar_t))) &&
-         FlushFileBuffers(output);
-    if (!CloseHandle(output)) ok = false;
-    output = INVALID_HANDLE_VALUE;
-    if (ok) {
-        ok = MoveFileExW(temp_path, path,
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-    }
-    if (!ok) DeleteFileW(temp_path);
-
-cleanup:
-    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
-    if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
-    free(bytes);
-    free(wide);
-    return ok;
-}
-
-static bool write_script_lines_to_handle(HANDLE file, wchar_t *const *lines, int count) {
-    static const unsigned char utf8_bom[3] = { 0xEF, 0xBB, 0xBF };
-    int i;
-    if (!write_all_bytes(file, utf8_bom, sizeof(utf8_bom))) return false;
-    for (i = 0; i < count; ++i) {
-        char *utf8_line;
-        int utf8_len;
-        const wchar_t *line = lines[i];
-        int wlen = (int)wcslen(line);
-        utf8_len = wlen > 0
-            ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                                  line, wlen, NULL, 0, NULL, NULL)
-            : 0;
-        if (wlen > 0 && utf8_len <= 0) return false;
-        utf8_line = (char *)malloc((size_t)utf8_len + 2);
-        if (!utf8_line) return false;
-        if (wlen > 0 && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                                            line, wlen, utf8_line, utf8_len,
-                                            NULL, NULL) != utf8_len) {
-            free(utf8_line);
-            return false;
-        }
-        utf8_line[utf8_len] = '\r';
-        utf8_line[utf8_len + 1] = '\n';
-        if (!write_all_bytes(file, utf8_line, (size_t)utf8_len + 2)) {
-            free(utf8_line);
-            return false;
-        }
-        free(utf8_line);
-    }
-    return FlushFileBuffers(file) != FALSE;
-}
-
-static bool write_script_lines_to_file(const wchar_t *path, wchar_t *const *lines, int count, DWORD attrs) {
-    wchar_t directory[MAX_PATH];
-    wchar_t temp_path[MAX_PATH];
-    HANDLE file;
-    bool ok;
-
-    wcscpy_s(directory, ARRAY_COUNT(directory), path);
-    PathRemoveFileSpecW(directory);
-    if (!directory[0]) wcscpy_s(directory, ARRAY_COUNT(directory), L".");
-    if (!GetTempFileNameW(directory, L"lbx", 0, temp_path)) return false;
-    file = CreateFileW(temp_path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING, attrs, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        DeleteFileW(temp_path);
-        return false;
-    }
-    ok = write_script_lines_to_handle(file, lines, count);
-    if (!CloseHandle(file)) ok = false;
-    if (ok) {
-        ok = MoveFileExW(temp_path, path,
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-    }
-    if (!ok) DeleteFileW(temp_path);
-    return ok;
-}
-
-static wchar_t *write_script_temp_file(const Entry *entry) {
-    wchar_t temp_dir[MAX_PATH];
-    wchar_t temp_path[MAX_PATH];
-    wchar_t guid_text[40];
-    wchar_t *result;
-    HANDLE file;
-    bool ok;
-    GUID guid;
-    if (!GetTempPathW(ARRAY_COUNT(temp_dir), temp_dir)) return NULL;
-    if (CoCreateGuid(&guid) != S_OK ||
-        StringFromGUID2(&guid, guid_text, ARRAY_COUNT(guid_text)) <= 0) return NULL;
-    if (swprintf_s(temp_path, ARRAY_COUNT(temp_path), L"%lslbx-%ls.ps1",
-                   temp_dir, guid_text) < 0) return NULL;
-    file = CreateFileW(temp_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
-                       NULL, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        return NULL;
-    }
-    ok = write_script_lines_to_handle(file, entry->script_lines, entry->script_count);
-    result = ok ? wcsdup_local(temp_path) : NULL;
-    if (!CloseHandle(file)) {
-        free(result);
-        result = NULL;
-    }
-    if (!result) {
-        DeleteFileW(temp_path);
-        return NULL;
-    }
-    return result;
-}
-
 static wchar_t *build_powershell_arguments(const Entry *entry, const wchar_t *script_path) {
     const wchar_t *no_exit = (!entry->run_hidden && entry->keep_open) ? L"-NoExit " : L"";
     size_t need = wcslen(no_exit) + wcslen(L"-ExecutionPolicy Bypass -File \"") + wcslen(script_path) + 4;
@@ -1350,8 +1001,8 @@ static wchar_t *load_entry_script_text(const Entry *entry) {
     }
     if (entry->script_file && entry->script_file[0]) {
         wchar_t full_path[MAX_PATH];
-        if (!resolve_script_file_path(&g_app, entry->script_file,
-                                      full_path, ARRAY_COUNT(full_path)) ||
+        if (!script_store_resolve_path(g_app.scripts_dir, entry->script_file,
+                                       full_path, ARRAY_COUNT(full_path)) ||
             !read_script_file_lines(full_path, &loaded_lines, &loaded_count)) return NULL;
         text = join_script_lines(loaded_lines, loaded_count);
         free_script_lines(loaded_lines, loaded_count);
@@ -1604,12 +1255,13 @@ static DWORD WINAPI launch_thread_proc(LPVOID param) {
             ps_args = build_pipe_powershell_arguments(entry, pipe_name);
         } else {
             if (entry->script_count > 0) {
-                script_path = write_script_temp_file(entry);
+                script_path = write_script_temp_file_lines(entry->script_lines,
+                                                           entry->script_count);
                 script_is_temp = true;
             } else {
                 wchar_t full_path[MAX_PATH];
-                if (resolve_script_file_path(&g_app, entry->script_file,
-                                             full_path, ARRAY_COUNT(full_path))) {
+                if (script_store_resolve_path(g_app.scripts_dir, entry->script_file,
+                                              full_path, ARRAY_COUNT(full_path))) {
                     script_path = wcsdup_local(full_path);
                 }
             }
@@ -2969,8 +2621,8 @@ static void init_fonts_brushes(AppState *app) {
     app->font_card_title = CreateFontW(-13, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                        DEFAULT_PITCH, L"Segoe UI");
-    app->category_font_h = clamp_i((int)GetPrivateProfileIntW(L"fonts", L"category_height",
-                                                              CATEGORY_FONT_H_DEFAULT, app->state_path),
+    app->category_font_h = clamp_i(window_state_load_category_font_height(
+                                       app->state_path, CATEGORY_FONT_H_DEFAULT),
                                    CATEGORY_FONT_H_MIN, CATEGORY_FONT_H_MAX);
     app->font_category = CreateFontW(-app->category_font_h, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -2987,124 +2639,26 @@ static void init_fonts_brushes(AppState *app) {
     app->brush_border = CreateSolidBrush(app->colors.interface_border);
 }
 
-static bool has_entry_with_command(const AppState *app, const wchar_t *command) {
-    int i;
-    for (i = 0; i < app->entries.count; ++i) {
-        if (app->entries.items[i].command && _wcsicmp(app->entries.items[i].command, command) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static int running_find(const AppState *app, const wchar_t *title, const wchar_t *category) {
-    int i;
-    for (i = 0; i < app->running_count; ++i) {
-        if (_wcsicmp(app->running[i].title, title) == 0 && _wcsicmp(app->running[i].category, category) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 static void running_add(AppState *app, const wchar_t *title, const wchar_t *category) {
-    int existing = running_find(app, title, category);
-    RunningMark *mark;
-    if (existing >= 0) {
-        app->running[existing].instances++;
-        return;
-    }
-    if (app->running_count == app->running_capacity) {
-        int capacity = app->running_capacity == 0 ? 8 : app->running_capacity * 2;
-        RunningMark *running = (RunningMark *)realloc(app->running,
-                                                       (size_t)capacity * sizeof(RunningMark));
-        if (!running) return;
-        app->running = running;
-        app->running_capacity = capacity;
-    }
-    mark = &app->running[app->running_count];
-    memset(mark, 0, sizeof(*mark));
-    mark->title = wcsdup_local(title);
-    mark->category = wcsdup_local(category);
-    if (!mark->title || !mark->category) {
-        free(mark->title);
-        free(mark->category);
-        memset(mark, 0, sizeof(*mark));
-        return;
-    }
-    mark->instances = 1;
-    app->running_count++;
+    running_tracker_add(&app->running_tracker, title, category);
 }
 
 static void running_remove(AppState *app, const wchar_t *title, const wchar_t *category) {
-    int i = running_find(app, title, category);
-    if (i < 0) return;
-    if (app->running[i].instances > 1) {
-        app->running[i].instances--;
-        return;
-    }
-    free(app->running[i].title);
-    free(app->running[i].category);
-    app->running[i] = app->running[app->running_count - 1];
-    app->running_count--;
+    running_tracker_remove(&app->running_tracker, title, category);
 }
 
 static void free_running_marks(AppState *app) {
-    int i;
-    for (i = 0; i < app->running_count; ++i) {
-        free(app->running[i].title);
-        free(app->running[i].category);
-    }
-    free(app->running);
-    app->running = NULL;
-    app->running_count = 0;
-    app->running_capacity = 0;
+    running_tracker_cleanup(&app->running_tracker);
 }
 
 static bool entry_is_running(AppState *app, const Entry *entry) {
-    return running_find(app, entry->title ? entry->title : L"", entry_category_name(entry)) >= 0;
-}
-
-static bool icon_cache_try_get(AppState *app, const wchar_t *key, HICON *out) {
-    int i;
-    for (i = 0; i < app->icon_cache_count; ++i) {
-        if (wcscmp(app->icon_cache[i].key, key) == 0) {
-            *out = app->icon_cache[i].icon;
-            return true;
-        }
-    }
-    return false;
-}
-
-static void icon_cache_add(AppState *app, const wchar_t *key, HICON icon) {
-    wchar_t *key_copy;
-    if (app->icon_cache_count == app->icon_cache_capacity) {
-        int new_cap = app->icon_cache_capacity == 0 ? 16 : app->icon_cache_capacity * 2;
-        IconCacheItem *items = (IconCacheItem *)realloc(app->icon_cache, (size_t)new_cap * sizeof(IconCacheItem));
-        if (!items) return;
-        app->icon_cache = items;
-        app->icon_cache_capacity = new_cap;
-    }
-    key_copy = wcsdup_local(key);
-    if (!key_copy) {
-        if (icon) DestroyIcon(icon);
-        return;
-    }
-    app->icon_cache[app->icon_cache_count].key = key_copy;
-    app->icon_cache[app->icon_cache_count].icon = icon;
-    app->icon_cache_count++;
+    return running_tracker_contains(&app->running_tracker,
+                                    entry->title ? entry->title : L"",
+                                    entry_category_name(entry));
 }
 
 static void free_icon_cache(AppState *app) {
-    int i;
-    for (i = 0; i < app->icon_cache_count; ++i) {
-        if (app->icon_cache[i].icon) DestroyIcon(app->icon_cache[i].icon);
-        free(app->icon_cache[i].key);
-    }
-    free(app->icon_cache);
-    app->icon_cache = NULL;
-    app->icon_cache_count = 0;
-    app->icon_cache_capacity = 0;
+    icon_cache_cleanup(&app->icon_cache);
 }
 
 static HICON get_entry_icon(AppState *app, const Entry *entry) {
@@ -3121,7 +2675,7 @@ static HICON get_entry_icon(AppState *app, const Entry *entry) {
     } else {
         wcscpy_s(key, ARRAY_COUNT(key), L"\x01NONE");
     }
-    if (icon_cache_try_get(app, key, &cached)) return cached;
+    if (icon_cache_find(&app->icon_cache, key, &cached)) return cached;
 
     memset(&info, 0, sizeof(info));
     if (!have_script && entry->command && entry->command[0]) {
@@ -3141,36 +2695,8 @@ static HICON get_entry_icon(AppState *app, const Entry *entry) {
             icon = info.hIcon;
         }
     }
-    icon_cache_add(app, key, icon);
+    icon_cache_store(&app->icon_cache, key, icon);
     return icon;
-}
-
-static void title_from_exe_path(const wchar_t *path, wchar_t *dst, size_t dst_count) {
-    const wchar_t *base = wcsrchr(path, L'\\');
-    const wchar_t *dot;
-    size_t len;
-    base = base ? base + 1 : path;
-    dot = wcsrchr(base, L'.');
-    len = dot ? (size_t)(dot - base) : wcslen(base);
-    if (len >= dst_count) len = dst_count - 1;
-    wcsncpy_s(dst, dst_count, base, len);
-}
-
-static bool has_entry_with_title_in_category(const AppState *app, const wchar_t *title, const wchar_t *category) {
-    int i;
-    for (i = 0; i < app->entries.count; ++i) {
-        const Entry *existing = &app->entries.items[i];
-        if (existing->title && _wcsicmp(existing->title, title) == 0 &&
-            _wcsicmp(entry_category_name(existing), category) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool ensure_scripts_dir(const AppState *app) {
-    if (CreateDirectoryW(app->scripts_dir, NULL)) return true;
-    return GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
 /* entry->script_file always holds a filename relative to app->scripts_dir,
@@ -3178,171 +2704,27 @@ static bool ensure_scripts_dir(const AppState *app) {
    scripts) relocatable: copy or move it anywhere (a different drive, a
    different machine) and scripts_dir is recomputed from config_path at
    startup, so references to it keep resolving correctly. */
-static bool resolve_script_file_path(const AppState *app, const wchar_t *script_file, wchar_t *out, size_t out_count) {
-    if (!script_file || !script_file[0]) return false;
-    swprintf(out, out_count, L"%ls\\%ls", app->scripts_dir, script_file);
-    return true;
-}
-
 /* Picks "<base_name>.ps1", or "<base_name> (2).ps1", " (3)", etc. if that
    name is already taken in the scripts folder — two different dropped files
    can share a filename, so collisions are resolved Explorer-style rather
    than one silently overwriting the other. Returns just the filename (see
-   resolve_script_file_path above), not a full path. */
-static wchar_t *make_unique_script_filename(const AppState *app, const wchar_t *base_name) {
-    wchar_t name[MAX_PATH];
-    wchar_t full_path[MAX_PATH];
-    int suffix;
-    for (suffix = 0; suffix < 1000; ++suffix) {
-        if (suffix == 0) {
-            swprintf(name, ARRAY_COUNT(name), L"%ls.ps1", base_name);
-        } else {
-            swprintf(name, ARRAY_COUNT(name), L"%ls (%d).ps1", base_name, suffix + 1);
-        }
-        swprintf(full_path, ARRAY_COUNT(full_path), L"%ls\\%ls", app->scripts_dir, name);
-        if (GetFileAttributesW(full_path) == INVALID_FILE_ATTRIBUTES) {
-            return wcsdup_local(name);
-        }
-    }
-    return NULL;
-}
-
-static bool build_batch_script_entry(AppState *app, const wchar_t *path, Entry *out_entry) {
-    wchar_t title[MAX_PATH];
-    wchar_t **src_lines = NULL;
-    int src_count = 0;
-    wchar_t **ps_lines = NULL;
-    int ps_count = 0;
-    wchar_t *filename;
-    wchar_t full_path[MAX_PATH];
-
-    title_from_exe_path(path, title, ARRAY_COUNT(title));
-    if (has_entry_with_title_in_category(app, title, L"General")) return false;
-    if (!read_script_file_lines(path, &src_lines, &src_count)) return false;
-
-    if (!convert_batch_to_powershell((const wchar_t **)src_lines, src_count,
-                                     &ps_lines, &ps_count, show_error_box)) {
-        free_script_lines(src_lines, src_count);
-        return false;
-    }
-    free_script_lines(src_lines, src_count);
-
-    if (!ensure_scripts_dir(app)) {
-        free_script_lines(ps_lines, ps_count);
-        return false;
-    }
-    filename = make_unique_script_filename(app, title);
-    if (!filename || !resolve_script_file_path(app, filename, full_path, ARRAY_COUNT(full_path)) ||
-        !write_script_lines_to_file(full_path, ps_lines, ps_count, FILE_ATTRIBUTE_NORMAL)) {
-        free(filename);
-        free_script_lines(ps_lines, ps_count);
-        return false;
-    }
-    free_script_lines(ps_lines, ps_count);
-
-    memset(out_entry, 0, sizeof(*out_entry));
-    out_entry->sort_order = -1;
-    out_entry->category = wcsdup_local(L"General");
-    out_entry->title = wcsdup_local(title);
-    out_entry->description = wcsdup_local(L"Converted from batch file");
-    out_entry->command = wcsdup_local(L"");
-    out_entry->arguments = wcsdup_local(L"");
-    out_entry->working_directory = wcsdup_local(L"");
-    out_entry->keep_open = true;
-    out_entry->script_file = filename;
-    if (!out_entry->category || !out_entry->title || !out_entry->description || !out_entry->command ||
-        !out_entry->arguments || !out_entry->working_directory) {
-        free_entry(out_entry);
-        return false;
-    }
-    return true;
-}
-
-static bool build_exe_entry(AppState *app, const wchar_t *path, Entry *out_entry) {
-    wchar_t title[MAX_PATH];
-    if (has_entry_with_command(app, path)) return false;
-    title_from_exe_path(path, title, ARRAY_COUNT(title));
-
-    memset(out_entry, 0, sizeof(*out_entry));
-    out_entry->sort_order = -1;
-    out_entry->category = wcsdup_local(L"General");
-    out_entry->title = wcsdup_local(title);
-    out_entry->description = wcsdup_local(L"");
-    out_entry->command = wcsdup_local(path);
-    out_entry->arguments = wcsdup_local(L"");
-    out_entry->working_directory = wcsdup_local(L"");
-    out_entry->keep_open = true;
-    if (!out_entry->category || !out_entry->title || !out_entry->description || !out_entry->command ||
-        !out_entry->arguments || !out_entry->working_directory) {
-        free_entry(out_entry);
-        return false;
-    }
-    return true;
-}
-
-static bool build_script_entry(AppState *app, const wchar_t *path, Entry *out_entry) {
-    wchar_t title[MAX_PATH];
-    wchar_t *filename;
-    wchar_t full_path[MAX_PATH];
-    title_from_exe_path(path, title, ARRAY_COUNT(title));
-    if (has_entry_with_title_in_category(app, title, L"General")) return false;
-
-    if (!ensure_scripts_dir(app)) return false;
-    filename = make_unique_script_filename(app, title);
-    if (!filename || !resolve_script_file_path(app, filename, full_path, ARRAY_COUNT(full_path))) {
-        free(filename);
-        return false;
-    }
-    if (!CopyFileW(path, full_path, FALSE)) {
-        free(filename);
-        return false;
-    }
-
-    memset(out_entry, 0, sizeof(*out_entry));
-    out_entry->sort_order = -1;
-    out_entry->category = wcsdup_local(L"General");
-    out_entry->title = wcsdup_local(title);
-    out_entry->description = wcsdup_local(L"");
-    out_entry->command = wcsdup_local(L"");
-    out_entry->arguments = wcsdup_local(L"");
-    out_entry->working_directory = wcsdup_local(L"");
-    out_entry->keep_open = true;
-    out_entry->script_file = filename;
-    if (!out_entry->category || !out_entry->title || !out_entry->description || !out_entry->command ||
-        !out_entry->arguments || !out_entry->working_directory) {
-        free_entry(out_entry);
-        return false;
-    }
-    return true;
-}
-
+   script store, not a full path. */
 static void handle_dropped_files(AppState *app, HDROP hdrop) {
     UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, NULL, 0);
     UINT i;
     bool added_any = false;
     EntryTransaction backup = {0};
+    EntryImportContext import_context = {&app->entries, app->scripts_dir,
+                                         show_error_box};
     if (!begin_entry_transaction(app, &backup)) {
         DragFinish(hdrop);
         return;
     }
     for (i = 0; i < count; ++i) {
         wchar_t path[MAX_PATH];
-        const wchar_t *ext;
         Entry entry;
-        bool built = false;
         if (!DragQueryFileW(hdrop, i, path, ARRAY_COUNT(path))) continue;
-        ext = wcsrchr(path, L'.');
-        if (!ext) continue;
-        if (_wcsicmp(ext, L".exe") == 0) {
-            built = build_exe_entry(app, path, &entry);
-        } else if (_wcsicmp(ext, L".bat") == 0 || _wcsicmp(ext, L".cmd") == 0) {
-            built = build_batch_script_entry(app, path, &entry);
-        } else if (_wcsicmp(ext, L".ps1") == 0) {
-            built = build_script_entry(app, path, &entry);
-        } else {
-            continue;
-        }
-        if (!built) continue;
+        if (entry_import_build(&import_context, path, &entry) != ENTRY_IMPORT_OK) continue;
 
         if (!entry_list_append(&app->entries, &entry)) {
             free_entry(&entry);
@@ -3379,11 +2761,6 @@ static void move_entry_to_category(AppState *app, int entry_index, const wchar_t
 
 static void reorder_entry_within_category(AppState *app, int dragged_index, int target_index, bool insert_after) {
     const wchar_t *category_name;
-    int *order;
-    int count;
-    int insert_pos = -1;
-    int next_order = 0;
-    int i;
     EntryTransaction backup = {0};
 
     if (!app || dragged_index < 0 || dragged_index >= app->entries.count) return;
@@ -3391,38 +2768,12 @@ static void reorder_entry_within_category(AppState *app, int dragged_index, int 
     category_name = entry_category_name(&app->entries.items[dragged_index]);
     if (wcscmp(entry_category_name(&app->entries.items[target_index]), category_name) != 0) return;
 
-    order = (int *)malloc((size_t)app->entries.count * sizeof(int));
-    if (!order) return;
-    count = collect_category_entry_indices(app, category_name, order);
-
-    {
-        int write = 0;
-        for (i = 0; i < count; ++i) {
-            if (order[i] == dragged_index) continue;
-            order[write++] = order[i];
-        }
-        count = write;
-    }
-    for (i = 0; i < count; ++i) {
-        if (order[i] == target_index) {
-            insert_pos = insert_after ? i + 1 : i;
-            break;
-        }
-    }
-    if (insert_pos < 0) insert_pos = count;
-    if (!begin_entry_transaction(app, &backup)) {
-        free(order);
+    if (!begin_entry_transaction(app, &backup)) return;
+    if (!entry_order_move_within_category(&app->entries, dragged_index,
+                                          target_index, insert_after)) {
+        discard_entry_transaction(&backup);
         return;
     }
-    for (i = count; i > insert_pos; --i) order[i] = order[i - 1];
-    order[insert_pos] = dragged_index;
-    count++;
-
-    for (i = 0; i < count; ++i) {
-        app->entries.items[order[i]].sort_order = next_order;
-        next_order += 10;
-    }
-    free(order);
     commit_entry_transaction(app, &backup);
 }
 
@@ -3596,19 +2947,11 @@ static void rename_category(AppState *app, int category_index) {
         }
     }
     if (app->state_path[0]) {
-        WritePrivateProfileStringW(L"category_colors", old_name, NULL, app->state_path);
+        window_state_save_category_color(app->state_path, old_name, false, 0);
     }
 
     ensure_category_cards_visible(app, find_category_index(app, final_name));
     InvalidateRect(app->hwnd, NULL, FALSE);
-}
-
-static void entry_list_remove_at(EntryList *list, int index) {
-    if (index < 0 || index >= list->count) return;
-    free_entry(&list->items[index]);
-    memmove(&list->items[index], &list->items[index + 1],
-            (size_t)(list->count - index - 1) * sizeof(Entry));
-    list->count--;
 }
 
 static const wchar_t **collect_category_names(const AppState *app) {
@@ -3641,7 +2984,8 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry,
 
     if (is_file_script) {
         if (!pending_script ||
-            !resolve_script_file_path(app, entry->script_file, full_path, ARRAY_COUNT(full_path)) ||
+            !script_store_resolve_path(app->scripts_dir, entry->script_file,
+                                       full_path, ARRAY_COUNT(full_path)) ||
             !read_script_file_lines(full_path, &pending_script->original_lines,
                                     &pending_script->original_count) ||
             !read_script_file_lines(full_path, &entry->script_lines, &entry->script_count)) {
@@ -3698,16 +3042,16 @@ static void edit_entry_at(AppState *app, int index) {
         return;
     }
     if (pending_script.active &&
-        !write_script_lines_to_file(pending_script.path, pending_script.updated_lines,
-                                    pending_script.updated_count, FILE_ATTRIBUTE_NORMAL)) {
+        !write_script_file_lines(pending_script.path, pending_script.updated_lines,
+                                 pending_script.updated_count)) {
         show_error_box(L"LaunchBox Error", L"Failed to save script file. The change was rolled back.");
         rollback_entry_transaction(app, &backup);
         discard_pending_script_edit(&pending_script);
         return;
     }
     if (!commit_entry_transaction(app, &backup) && pending_script.active &&
-        !write_script_lines_to_file(pending_script.path, pending_script.original_lines,
-                                    pending_script.original_count, FILE_ATTRIBUTE_NORMAL)) {
+        !write_script_file_lines(pending_script.path, pending_script.original_lines,
+                                 pending_script.original_count)) {
         show_error_box(L"LaunchBox Error",
                        L"The config was rolled back, but the original script file could not be restored.");
     }
@@ -3877,7 +3221,7 @@ static void show_background_context_menu(AppState *app, HWND hwnd, int x, int y)
     choice = show_context_menu(hwnd, &app->colors, pt.x, pt.y, items, 1);
     if (choice == 0) {
         app->sounds_muted = !app->sounds_muted;
-        WritePrivateProfileStringW(L"sound", L"muted", app->sounds_muted ? L"1" : L"0", app->state_path);
+        window_state_save_sounds_muted(app->state_path, app->sounds_muted);
         if (app->sounds_muted) PlaySoundW(NULL, NULL, 0);
     }
 }
@@ -4988,8 +4332,8 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 static void load_persisted_window_size(AppState *app) {
     int saved_w;
     int saved_h;
-    saved_w = (int)GetPrivateProfileIntW(L"window", L"width", app->form_w, app->state_path);
-    saved_h = (int)GetPrivateProfileIntW(L"window", L"height", app->form_h, app->state_path);
+    saved_w = window_state_load_window_width(app->state_path, app->form_w);
+    saved_h = window_state_load_window_height(app->state_path, app->form_h);
     app->form_w = max_i(saved_w, MIN_CLIENT_W);
     app->form_h = max_i(saved_h, MIN_CLIENT_H);
 }
@@ -4999,10 +4343,8 @@ static void load_persisted_category_states(AppState *app) {
     if (!app->state_path[0]) return;
     for (i = 0; i < app->category_count; ++i) {
         CategoryVisual *category = &app->categories[i];
-        category->collapsed = GetPrivateProfileIntW(L"categories",
-                                                    category->name,
-                                                    category->collapsed ? 1 : 0,
-                                                    app->state_path) != 0;
+        category->collapsed = window_state_load_category_collapsed(
+            app->state_path, category->name, category->collapsed);
     }
     reorder_categories_from_ini(app);
 }
@@ -5011,16 +4353,9 @@ static void load_persisted_category_colors(AppState *app) {
     int i;
     if (!app->state_path[0]) return;
     for (i = 0; i < app->category_count; ++i) {
-        wchar_t hex[16];
         CategoryVisual *category = &app->categories[i];
-        GetPrivateProfileStringW(L"category_colors", category->name, L"", hex, ARRAY_COUNT(hex), app->state_path);
-        if (hex[0]) {
-            unsigned long value = wcstoul(hex, NULL, 16);
-            category->color = RGB((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF);
-            category->has_color = true;
-        } else {
-            category->has_color = false;
-        }
+        category->has_color = window_state_load_category_color(
+            app->state_path, category->name, &category->color);
     }
 }
 
@@ -5028,14 +4363,8 @@ static void persist_category_color(const AppState *app, int category_index) {
     const CategoryVisual *category;
     if (!app->state_path[0] || category_index < 0 || category_index >= app->category_count) return;
     category = &app->categories[category_index];
-    if (category->has_color) {
-        wchar_t hex[16];
-        swprintf(hex, ARRAY_COUNT(hex), L"%02X%02X%02X",
-                 GetRValue(category->color), GetGValue(category->color), GetBValue(category->color));
-        WritePrivateProfileStringW(L"category_colors", category->name, hex, app->state_path);
-    } else {
-        WritePrivateProfileStringW(L"category_colors", category->name, NULL, app->state_path);
-    }
+    window_state_save_category_color(app->state_path, category->name,
+                                     category->has_color, category->color);
 }
 
 static bool pick_color(HWND owner, COLORREF initial, COLORREF *out) {
@@ -5075,28 +4404,16 @@ static void reset_category_color(AppState *app, int category_index) {
 
 static void save_window_size(const AppState *app) {
     int i;
-    wchar_t width_text[16];
-    wchar_t height_text[16];
-    wchar_t order_text[16];
-    wchar_t font_h_text[16];
     if (!app->state_path[0]) return;
     if (app->form_w < MIN_CLIENT_W || app->form_h < MIN_CLIENT_H) return;
-    swprintf(width_text, ARRAY_COUNT(width_text), L"%d", app->form_w);
-    swprintf(height_text, ARRAY_COUNT(height_text), L"%d", app->form_h);
-    WritePrivateProfileStringW(L"window", L"width", width_text, app->state_path);
-    WritePrivateProfileStringW(L"window", L"height", height_text, app->state_path);
-    swprintf(font_h_text, ARRAY_COUNT(font_h_text), L"%d", app->category_font_h);
-    WritePrivateProfileStringW(L"fonts", L"category_height", font_h_text, app->state_path);
+    window_state_save_window_size(app->state_path, app->form_w, app->form_h);
+    window_state_save_category_font_height(app->state_path, app->category_font_h);
     for (i = 0; i < app->category_count; ++i) {
-        WritePrivateProfileStringW(L"categories",
-                                   app->categories[i].name,
-                                   app->categories[i].collapsed ? L"1" : L"0",
-                                   app->state_path);
-        swprintf(order_text, ARRAY_COUNT(order_text), L"%d", i);
-        WritePrivateProfileStringW(L"category_order",
-                                   app->categories[i].name,
-                                   order_text,
-                                   app->state_path);
+        window_state_save_category_collapsed(app->state_path,
+                                             app->categories[i].name,
+                                             app->categories[i].collapsed);
+        window_state_save_category_order(app->state_path,
+                                         app->categories[i].name, i);
     }
 }
 
@@ -5128,12 +4445,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
         return 0;
     }
     build_window_state_path(g_app.state_path, ARRAY_COUNT(g_app.state_path), g_app.exe_path);
-    if (!ensure_unicode_ini_file(g_app.state_path)) {
+    if (!window_state_prepare_file(g_app.state_path)) {
         show_error_box(L"LaunchBox Error", L"Failed to prepare the window settings file.");
         if (argv) LocalFree(argv);
         return 1;
     }
-    g_app.sounds_muted = GetPrivateProfileIntW(L"sound", L"muted", 0, g_app.state_path) != 0;
+    g_app.sounds_muted = window_state_load_sounds_muted(g_app.state_path);
     if (argc > 1) {
         wcscpy_s(g_app.config_path, ARRAY_COUNT(g_app.config_path), argv[1]);
     } else {

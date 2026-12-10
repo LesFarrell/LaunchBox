@@ -138,3 +138,13 @@ Entry *entry_list_append(EntryList *list, Entry *entry) {
     memset(entry, 0, sizeof(*entry));
     return appended;
 }
+
+bool entry_list_remove_at(EntryList *list, int index) {
+    if (!list || index < 0 || index >= list->count) return false;
+    free_entry(&list->items[index]);
+    memmove(&list->items[index], &list->items[index + 1],
+            (size_t)(list->count - index - 1) * sizeof(Entry));
+    --list->count;
+    memset(&list->items[list->count], 0, sizeof(Entry));
+    return true;
+}

@@ -1,4 +1,5 @@
 #include "json.h"
+#include "config/config_file_io.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -629,39 +630,6 @@ static bool parse_config_json(const char *json, EntryList *list, Palette *colors
     return found_cards && *p.cur == '\0';
 }
 
-static bool read_file_utf8(const wchar_t *path, char **out_data) {
-    HANDLE file = INVALID_HANDLE_VALUE;
-    LARGE_INTEGER size = {0};
-    DWORD read_bytes = 0;
-    char *data = NULL;
-    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > 64 * 1024 * 1024) {
-        CloseHandle(file);
-        return false;
-    }
-    data = (char *)calloc((size_t)size.QuadPart + 1, 1);
-    if (!data) {
-        CloseHandle(file);
-        return false;
-    }
-    if (!ReadFile(file, data, (DWORD)size.QuadPart, &read_bytes, NULL)) {
-        free(data);
-        CloseHandle(file);
-        return false;
-    }
-    CloseHandle(file);
-    data[read_bytes] = '\0';
-    if (read_bytes >= 3 &&
-        (unsigned char)data[0] == 0xEF &&
-        (unsigned char)data[1] == 0xBB &&
-        (unsigned char)data[2] == 0xBF) {
-        memmove(data, data + 3, read_bytes - 2);
-    }
-    *out_data = data;
-    return true;
-}
-
 static char *wide_to_utf8_dup(const wchar_t *src) {
     int needed;
     char *dst;
@@ -738,52 +706,6 @@ static bool buf_append_drawtext_json_string(char **buf, size_t *len, size_t *cap
     plain[written] = L'\0';
     ok = buf_append_json_string(buf, len, cap, plain);
     free(plain);
-    return ok;
-}
-
-static bool write_all(HANDLE file, const void *data, size_t data_len) {
-    const unsigned char *cursor = (const unsigned char *)data;
-    while (data_len > 0) {
-        DWORD chunk = data_len > MAXDWORD ? MAXDWORD : (DWORD)data_len;
-        DWORD written = 0;
-        if (!WriteFile(file, cursor, chunk, &written, NULL) || written == 0) return false;
-        cursor += written;
-        data_len -= written;
-    }
-    return true;
-}
-
-static bool write_file_utf8(const wchar_t *path, const char *data, size_t data_len) {
-    wchar_t directory[MAX_PATH];
-    wchar_t temp_path[MAX_PATH];
-    wchar_t *slash;
-    HANDLE file;
-    bool ok;
-
-    if (wcscpy_s(directory, ARRAY_COUNT(directory), path) != 0) return false;
-    slash = wcsrchr(directory, L'\\');
-    if (!slash) slash = wcsrchr(directory, L'/');
-    if (slash) {
-        *slash = L'\0';
-        if (!directory[0]) wcscpy_s(directory, ARRAY_COUNT(directory), L"\\");
-    } else {
-        wcscpy_s(directory, ARRAY_COUNT(directory), L".");
-    }
-    if (!GetTempFileNameW(directory, L"lbx", 0, temp_path)) return false;
-
-    file = CreateFileW(temp_path, GENERIC_WRITE, 0, NULL, TRUNCATE_EXISTING,
-                       FILE_ATTRIBUTE_NORMAL, NULL);
-    if (file == INVALID_HANDLE_VALUE) {
-        DeleteFileW(temp_path);
-        return false;
-    }
-    ok = write_all(file, data, data_len) && FlushFileBuffers(file);
-    if (!CloseHandle(file)) ok = false;
-    if (ok) {
-        ok = MoveFileExW(temp_path, path,
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-    }
-    if (!ok) DeleteFileW(temp_path);
     return ok;
 }
 
@@ -876,7 +798,7 @@ bool save_config_to_file(const wchar_t *config_path, const EntryList *entries,
     }
     ok = ok && buf_append_str(&buf, &len, &cap, "  ]\r\n}\r\n");
 
-    if (ok) ok = write_file_utf8(config_path, buf, len);
+    if (ok) ok = config_file_io_write_utf8(config_path, buf, len);
     free(buf);
     return ok;
 }
@@ -885,7 +807,7 @@ JsonLoadStatus load_config_from_file(const wchar_t *config_path, EntryList *out_
                                      Palette *colors, bool *out_needs_save) {
     char *json = NULL;
     EntryList new_list = {0};
-    if (!read_file_utf8(config_path, &json)) {
+    if (!config_file_io_read_utf8(config_path, &json)) {
         return JSON_LOAD_READ_ERROR;
     }
     bool needs_save = false;

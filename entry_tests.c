@@ -10,6 +10,7 @@ int main(void) {
     Entry clone = {0};
     EntryList list = {0};
     EntryList list_clone = {0};
+    Entry second = {0};
     int passed = 0;
 
     source.category = _wcsdup(L"Tools");
@@ -47,11 +48,17 @@ int main(void) {
     if (!entry_list_clone(&list_clone, &list) || list_clone.count != 1 ||
         list_clone.items == list.items || list_clone.items[0].title == list.items[0].title ||
         wcscmp(list_clone.items[0].title, L"Original") != 0) goto done;
+    if (!entry_clone(&second, &list.items[0]) || !entry_list_append(&list, &second) ||
+        list.count != 2) goto done;
+    if (!entry_list_remove_at(&list, 0) || list.count != 1 ||
+        wcscmp(list.items[0].title, L"Original") != 0) goto done;
+    if (entry_list_remove_at(&list, -1) || entry_list_remove_at(&list, 1)) goto done;
     passed = 1;
 
 done:
     free_entry(&source);
     free_entry(&clone);
+    free_entry(&second);
     free_entries(&list);
     free_entries(&list_clone);
     if (!passed) {

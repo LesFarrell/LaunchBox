@@ -26,6 +26,8 @@ int main(void) {
                                   't', 'w', 'o', '\n', '\n'};
     const unsigned char utf16[] = {0xFF, 0xFE, 'a', 0, '\r', 0, '\n', 0,
                                    'b', 0, '\n', 0};
+    wchar_t *written_lines[2] = {L"caf\x00E9", L"second"};
+    wchar_t *temp_script = NULL;
     wchar_t **lines = NULL;
     int count = 0;
     int passed = 0;
@@ -40,12 +42,31 @@ int main(void) {
     if (!write_bytes(utf16_path, utf16, sizeof(utf16))) goto done;
     if (!read_script_file_lines(utf16_path, &lines, &count) || count != 2 ||
         wcscmp(lines[0], L"a") != 0 || wcscmp(lines[1], L"b") != 0) goto done;
+    free_lines(lines, count);
+    lines = NULL;
+    count = 0;
+
+    if (!write_script_file_lines(utf8_path, written_lines, 2) ||
+        !read_script_file_lines(utf8_path, &lines, &count) || count != 2 ||
+        wcscmp(lines[0], written_lines[0]) != 0 ||
+        wcscmp(lines[1], written_lines[1]) != 0) goto done;
+    free_lines(lines, count);
+    lines = NULL;
+    count = 0;
+
+    temp_script = write_script_temp_file_lines(written_lines, 2);
+    if (!temp_script || !read_script_file_lines(temp_script, &lines, &count) ||
+        count != 2 || wcscmp(lines[0], written_lines[0]) != 0) goto done;
     passed = 1;
 
 done:
     free_lines(lines, count);
     _wremove(utf8_path);
     _wremove(utf16_path);
+    if (temp_script) {
+        _wremove(temp_script);
+        free(temp_script);
+    }
     if (!passed) {
         fprintf(stderr, "Script I/O tests failed\n");
         return 1;

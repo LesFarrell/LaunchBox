@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <windows.h>
+#include "entries/category_model.h"
 
 typedef struct {
     RECT rect;
@@ -11,14 +12,6 @@ typedef struct {
     bool hovered;
     bool pressed;
 } CardVisual;
-
-typedef struct {
-    wchar_t *name;
-    RECT rect;
-    bool collapsed;
-    bool has_color;
-    COLORREF color;
-} CategoryVisual;
 
 int layout_compute_columns(int count, int client_width, int margin, int gap,
                            int preferred_card_width, int minimum_card_width);

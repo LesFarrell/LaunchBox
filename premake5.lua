@@ -1,0 +1,175 @@
+local root_dir = path.getabsolute(".")
+
+workspace "Launcher"
+    location "build/premake"
+    configurations { "Debug", "Release" }
+    platforms { "x64" }
+    architecture "x86_64"
+    startproject "launchbox"
+
+    language "C"
+    cdialect "C11"
+    characterset "Unicode"
+    staticruntime "On"
+    runtime "Release"
+    warnings "Extra"
+    fatalwarnings "All"
+    flags { "MultiProcessorCompile" }
+    defines { "UNICODE", "_UNICODE" }
+    includedirs { root_dir }
+
+    filter "action:vs*"
+        buildoptions { "/utf-8" }
+        systemversion "latest"
+
+    filter "configurations:Debug"
+        symbols "On"
+        optimize "Off"
+
+    filter "configurations:Release"
+        symbols "Off"
+        optimize "Size"
+        linktimeoptimization "On"
+
+    filter {}
+
+local application_sources = {
+    "launchbox.c",
+    "entries/entry_order.c",
+    "entries/category_model.c",
+    "entries/entry_import.c",
+    "runtime/running_tracker.c",
+    "ui/icon_cache.c",
+    "config/config_file_io.c",
+    "config/window_state.c",
+    "batch_convert.c",
+    "layout.c",
+    "live_card_runtime.c",
+    "web_status_runtime.c",
+    "monitor_state.c",
+    "process_runtime.c",
+    "entry.c",
+    "entry_kind.c",
+    "process_match.c",
+    "path_utils.c",
+    "web_client.c",
+    "palette.c",
+    "script_io.c",
+    "script_store.c",
+    "json.c",
+    "dialogs.c",
+    "feed_parser.c"
+}
+
+project "launchbox"
+    kind "WindowedApp"
+    targetname "launchbox"
+    targetdir (root_dir)
+    objdir "build/obj/%{cfg.buildcfg}/%{prj.name}"
+    files (application_sources)
+    files { "**.h", "launchbox.rc", "resource.h", "assets/launchbox.ico" }
+    links {
+        "advapi32",
+        "comctl32",
+        "comdlg32",
+        "gdi32",
+        "iphlpapi",
+        "msimg32",
+        "ole32",
+        "pdh",
+        "psapi",
+        "shell32",
+        "shlwapi",
+        "user32",
+        "winhttp",
+        "winmm",
+        "wlanapi",
+        "ws2_32"
+    }
+
+local function unit_test(name, sources)
+    project(name)
+        kind "ConsoleApp"
+        targetdir "build/tests/%{cfg.buildcfg}"
+        objdir "build/obj/%{cfg.buildcfg}/%{prj.name}"
+        files(sources)
+end
+
+group "Tests"
+
+unit_test("entry_tests", {
+    "entry_tests.c", "entry.c"
+})
+
+unit_test("entry_kind_tests", {
+    "entry_kind_tests.c", "entry_kind.c"
+})
+
+unit_test("entry_order_tests", {
+    "entries/entry_order_tests.c", "entries/entry_order.c"
+})
+
+unit_test("category_model_tests", {
+    "entries/category_model_tests.c", "entries/category_model.c"
+})
+
+unit_test("entry_import_tests", {
+    "entries/entry_import_tests.c", "entries/entry_import.c", "script_store.c",
+    "script_io.c", "batch_convert.c", "entry.c"
+})
+
+unit_test("running_tracker_tests", {
+    "runtime/running_tracker_tests.c", "runtime/running_tracker.c"
+})
+
+unit_test("config_file_io_tests", {
+    "config/config_file_io_tests.c", "config/config_file_io.c"
+})
+
+unit_test("window_state_tests", {
+    "config/window_state_tests.c", "config/window_state.c"
+})
+
+unit_test("batch_convert_tests", {
+    "batch_convert_tests.c", "batch_convert.c"
+})
+
+unit_test("layout_tests", {
+    "layout_tests.c", "layout.c"
+})
+
+unit_test("live_card_runtime_tests", {
+    "live_card_runtime_tests.c", "live_card_runtime.c", "entry_kind.c"
+})
+
+unit_test("process_match_tests", {
+    "process_match_tests.c", "process_match.c"
+})
+
+unit_test("process_runtime_tests", {
+    "process_runtime_tests.c", "process_runtime.c", "process_match.c", "entry_kind.c"
+})
+
+unit_test("path_utils_tests", {
+    "path_utils_tests.c", "path_utils.c"
+})
+
+unit_test("web_client_tests", {
+    "web_client_tests.c", "web_client.c", "feed_parser.c"
+})
+
+unit_test("web_status_runtime_tests", {
+    "web_status_runtime_tests.c", "web_status_runtime.c", "web_client.c", "feed_parser.c"
+})
+
+unit_test("script_io_tests", {
+    "script_io_tests.c", "script_io.c"
+})
+
+unit_test("feed_parser_tests", {
+    "feed_parser_tests.c", "feed_parser.c"
+})
+
+unit_test("json_tests", {
+    "json_tests.c", "json.c", "config/config_file_io.c", "entry.c"
+})

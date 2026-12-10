@@ -40,6 +40,48 @@ if /i "%~1"=="test" (
     del /q entry_kind_tests.exe entry_kind_tests.obj entry_kind.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 
+    cl.exe /nologo /W4 /WX /MT /utf-8 entries\entry_order_tests.c entries\entry_order.c /Fe:entry_order_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\entry_order_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q entry_order_tests.exe entry_order_tests.obj entry_order.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE entries\category_model_tests.c entries\category_model.c /Fe:category_model_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\category_model_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q category_model_tests.exe category_model_tests.obj category_model.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE entries\entry_import_tests.c entries\entry_import.c script_store.c script_io.c batch_convert.c entry.c /Fe:entry_import_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\entry_import_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q entry_import_tests.exe entry_import_tests.obj entry_import.obj script_store.obj script_io.obj batch_convert.obj entry.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 runtime\running_tracker_tests.c runtime\running_tracker.c /Fe:running_tracker_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\running_tracker_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q running_tracker_tests.exe running_tracker_tests.obj running_tracker.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE config\config_file_io_tests.c config\config_file_io.c /Fe:config_file_io_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\config_file_io_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q config_file_io_tests.exe config_file_io_tests.obj config_file_io.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE config\window_state_tests.c config\window_state.c /Fe:window_state_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\window_state_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q window_state_tests.exe window_state_tests.obj window_state.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
     cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE batch_convert_tests.c batch_convert.c /Fe:batch_convert_tests.exe
     if errorlevel 1 exit /b !errorlevel!
     .\batch_convert_tests.exe
@@ -110,17 +152,17 @@ if /i "%~1"=="test" (
     del /q feed_parser_tests.exe feed_parser_tests.obj feed_parser.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 
-    cl.exe /nologo /W4 /WX /MT /utf-8 json_tests.c json.c entry.c /Fe:json_tests.exe
+    cl.exe /nologo /W4 /WX /MT /utf-8 json_tests.c json.c config\config_file_io.c entry.c /Fe:json_tests.exe
     if errorlevel 1 exit /b !errorlevel!
     .\json_tests.exe
     set "TEST_ERROR=!errorlevel!"
-    del /q json_tests.exe json_tests.obj json.obj entry.obj >nul 2>&1
+    del /q json_tests.exe json_tests.obj json.obj config_file_io.obj entry.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 )
 
-cl.exe /nologo /W4 /WX /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c batch_convert.c layout.c live_card_runtime.c web_status_runtime.c monitor_state.c process_runtime.c entry.c entry_kind.c process_match.c path_utils.c web_client.c palette.c script_io.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:!LAUNCHBOX_OUTPUT! /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
+cl.exe /nologo /W4 /WX /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entries\entry_order.c entries\category_model.c entries\entry_import.c runtime\running_tracker.c ui\icon_cache.c config\config_file_io.c config\window_state.c batch_convert.c layout.c live_card_runtime.c web_status_runtime.c monitor_state.c process_runtime.c entry.c entry_kind.c process_match.c path_utils.c web_client.c palette.c script_io.c script_store.c json.c dialogs.c feed_parser.c launchbox_res.res /Fe:!LAUNCHBOX_OUTPUT! /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
 set "BUILD_ERROR=!errorlevel!"
-del /q launchbox.obj batch_convert.obj layout.obj live_card_runtime.obj web_status_runtime.obj monitor_state.obj process_runtime.obj entry.obj entry_kind.obj process_match.obj path_utils.obj web_client.obj palette.obj script_io.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
+del /q launchbox.obj entry_order.obj category_model.obj entry_import.obj running_tracker.obj icon_cache.obj config_file_io.obj window_state.obj batch_convert.obj layout.obj live_card_runtime.obj web_status_runtime.obj monitor_state.obj process_runtime.obj entry.obj entry_kind.obj process_match.obj path_utils.obj web_client.obj palette.obj script_io.obj script_store.obj json.obj dialogs.obj feed_parser.obj launchbox_res.res >nul 2>&1
 if not "!BUILD_ERROR!"=="0" exit /b !BUILD_ERROR!
 
 echo Built !LAUNCHBOX_OUTPUT!
