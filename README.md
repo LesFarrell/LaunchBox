@@ -58,7 +58,7 @@ separately named executable without stopping it:
 
 ### Source layout
 
-- `launchbox.c` is the composition root and owns application startup, top-level state, rendering, and Windows message routing.
+- `launchbox.c` is the composition root and owns application startup, top-level rendering, and Windows message routing; `app_state.h` defines its assembled state.
 - `entries/entry_order.c` owns category filtering and deterministic card ordering without global sort state.
 - `entries/entry_category.c` owns the default-category rule, category assignment and reassignment, and default cards for newly created categories.
 - `entries/entry_transaction.c` owns deep entry/category snapshots and rollback ownership transfer for config edits.
@@ -69,8 +69,12 @@ separately named executable without stopping it:
 - `runtime/entry_launcher.c` owns asynchronous process and PowerShell execution and reports lifecycle events through an injected callback.
 - `runtime/card_sound.c` resolves configured sound paths and plays card and launch-result sounds.
 - `runtime/single_instance.c` owns the per-executable mutex and activation of an existing Launcher window.
+- `runtime/run_notify.h` defines the launch-lifecycle notification payload passed through the window queue.
 - `config/default_config.c` creates the initial JSON config without overwriting an existing file.
 - `ui/icon_cache.c` owns cached shell icons and their lifetime.
+- `ui/category_combo.c` owns the category selector's Win32 control, custom drawing, and subclass lifecycle.
+- `ui/footer_button.c` owns footer-button geometry, hit testing, and drawing.
+- `ui/card_search.c` owns card-search text editing, case-insensitive title matching, and active/match state.
 - `config/config_file_io.c` owns bounded UTF-8 reads and atomic configuration-file replacement.
 - `config/window_state.c` owns the Unicode INI file and persisted window, sound, font, and category presentation settings.
 - `entry.c` owns `Entry`/`EntryList` allocation, cloning, appending, removal, and cleanup.
@@ -88,10 +92,12 @@ separately named executable without stopping it:
 - `palette.c` defines the built-in colour defaults.
 - `script_io.c` decodes script files and atomically writes UTF-8 or temporary PowerShell scripts.
 - `script_store.c` owns relocatable script-folder paths and collision-free stored script names.
+- `scripts/pending_script_edit.c` owns staged external-script buffers and their cleanup.
+- `text/wide_string.h` owns the shared heap-copy operations for nullable and required wide strings.
 - `feed_parser.c` decodes RSS/Atom documents and extracts feed items.
-- `dialogs.c` implements palette-matched prompts, menus, messages, and the card editor.
+- `ui/` also contains the palette-matched context menu, prompts, messages, card editor, monitor graph, and text-rendering components.
 
-`build_launchbox.bat test` runs nineteen dedicated suites covering the entry and category models, dropped-file imports, card types, entry ordering, running-launch tracking, configuration and window-state file I/O, batch conversion, layout geometry, live-card, web-status, and process runtimes, process matching, path derivation, HTTP validation, script I/O, feed parsing, and JSON before building the application.
+`build_launchbox.bat test` runs the dedicated unit suites, including category-selector mapping, before building the application.
 
 ## Using the interface
 

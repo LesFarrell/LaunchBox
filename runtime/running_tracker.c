@@ -1,4 +1,5 @@
 #include "running_tracker.h"
+#include "../text/wide_string.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -7,13 +8,6 @@ struct RunningMark {
     wchar_t *category;
     int instances;
 };
-
-static wchar_t *duplicate_text(const wchar_t *source) {
-    size_t length = wcslen(source);
-    wchar_t *copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) memcpy(copy, source, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 static int find_mark(const RunningTracker *tracker, const wchar_t *title,
                      const wchar_t *category) {
@@ -48,8 +42,8 @@ bool running_tracker_add(RunningTracker *tracker, const wchar_t *title,
 
     mark = &tracker->items[tracker->count];
     memset(mark, 0, sizeof(*mark));
-    mark->title = duplicate_text(title);
-    mark->category = duplicate_text(category);
+    mark->title = wide_string_duplicate(title);
+    mark->category = wide_string_duplicate(category);
     if (!mark->title || !mark->category) {
         free(mark->title);
         free(mark->category);

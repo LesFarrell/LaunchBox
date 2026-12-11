@@ -34,15 +34,20 @@
 #include "runtime/entry_launcher.h"
 #include "runtime/process_control.h"
 #include "runtime/single_instance.h"
+#include "runtime/run_notify.h"
 #include "ui/icon_cache.h"
 #include "ui/context_menu.h"
 #include "ui/text_prompt_dialog.h"
 #include "ui/text_rendering.h"
 #include "ui/monitor_graph.h"
+#include "ui/category_combo.h"
 #include "config/window_state.h"
 #include "config/default_config.h"
 #include "entries/input_template.h"
 #include "script_store.h"
+#include "text/wide_string.h"
+#include "app_state.h"
+#include "scripts/pending_script_edit.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,11 +99,6 @@ static const wchar_t APP_WINDOW_TITLE[] = L"LaunchBox";
 #define STARTUP_TIMER_ID 5
 #define STARTUP_DEFER_MS 1
 
-typedef struct {
-    wchar_t *title;
-    wchar_t *category;
-} RunNotify;
-
 enum {
     CARD_W = 280,
     CARD_W_MIN = 220,
@@ -147,103 +147,6 @@ enum {
     STARTUP_STAGE_COMPLETE
 };
 
-typedef struct {
-    bool active;
-    wchar_t path[MAX_PATH];
-    wchar_t **original_lines;
-    int original_count;
-    wchar_t **updated_lines;
-    int updated_count;
-} PendingScriptEdit;
-
-typedef struct {
-    RECT rect;
-    const wchar_t *label;
-    bool hovered;
-    bool pressed;
-} FooterButton;
-
-typedef struct {
-    HWND hwnd;
-    HWND category_combo;
-    SingleInstance single_instance;
-    wchar_t exe_path[MAX_PATH];
-    wchar_t config_path[MAX_PATH];
-    wchar_t config_name[MAX_PATH];
-    wchar_t state_path[MAX_PATH];
-    wchar_t scripts_dir[MAX_PATH];
-    Palette colors;
-    EntryList entries;
-    CardVisual *cards;
-    CategoryVisual *categories;
-    int category_count;
-    int cols;
-    int rows;
-    int form_w;
-    int form_h;
-    int card_w;
-    int category_h;
-    int category_font_h;
-    int footer_h;
-    int grid_content_h;
-    int scroll_h;
-    int max_scroll;
-    int scroll_y;
-    RECT scroll_track_rect;
-    bool scroll_dragging;
-    int scroll_drag_offset;
-    int hover_category;
-    int hover_card;
-    int pressed_category;
-    bool category_dragging;
-    int category_drag_start_y;
-    int category_drag_grab_x;
-    int category_drag_grab_y;
-    int pressed_card;
-    int card_drag_start_x;
-    int card_drag_start_y;
-    bool card_dragging;
-    int card_drag_target_category;
-    int card_drag_target_card;
-    bool card_drag_insert_after;
-    int card_drag_grab_x;
-    int card_drag_grab_y;
-    int last_mouse_x;
-    int last_mouse_y;
-    int flash_card;
-    int context_menu_card;
-    int context_menu_category;
-    bool search_active;
-    wchar_t search_text[128];
-    int search_match_card;
-    RunningTracker running_tracker;
-    IconCache icon_cache;
-    MonitorState monitor;
-    ProcessRuntime process_runtime;
-    LiveCardRuntime live_card_runtime;
-    WebStatusRuntime web_status_runtime;
-    bool sounds_muted;
-    int startup_stage;
-    FooterButton btn_new_category;
-    FooterButton btn_new_card;
-    FooterButton btn_collapse_all;
-    FooterButton btn_edit;
-    FooterButton btn_reload;
-    HFONT font_title;
-    HFONT font_small;
-    HFONT font_admin_badge;
-    HFONT font_card_title;
-    HFONT font_category;
-    HFONT font_mono;
-    HBRUSH brush_bg_dark;
-    HBRUSH brush_bg_card;
-    HBRUSH brush_bg_card_hov;
-    HBRUSH brush_accent;
-    HBRUSH brush_admin_bg;
-    HBRUSH brush_admin_border;
-    HBRUSH brush_border;
-} AppState;
-
 static AppState g_app = {0};
 
 static void set_scroll_y(AppState *app, int scroll_y);
@@ -252,11 +155,6 @@ static void refresh_category_combo(AppState *app);
 static void position_category_combo(AppState *app);
 static bool create_category_combo(AppState *app, HINSTANCE instance);
 static void jump_to_selected_category(AppState *app);
-static bool draw_category_combo_item(AppState *app, const DRAWITEMSTRUCT *draw);
-static LRESULT CALLBACK category_combo_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                                 UINT_PTR subclass_id, DWORD_PTR ref_data);
-static LRESULT CALLBACK category_combo_list_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                                      UINT_PTR subclass_id, DWORD_PTR ref_data);
 static void recalc_layout(AppState *app, int client_w, int client_h);
 static void save_window_size(const AppState *app);
 static void free_categories(AppState *app);
@@ -289,23 +187,6 @@ static void search_update_match(AppState *app);
 static void search_begin(AppState *app);
 static void search_end(AppState *app);
 static void show_category_context_menu(AppState *app, HWND hwnd, int category_index, int x, int y);
-static ProcessState *find_process_state(AppState *app, const wchar_t *target, bool create);
-static void sample_process_states(AppState *app);
-static void free_process_states(AppState *app);
-static LiveCardState *find_live_card_state(AppState *app, const wchar_t *type,
-                                           const wchar_t *target, bool create);
-static void sample_live_card_states(AppState *app);
-static void free_live_card_states(AppState *app);
-
-static wchar_t *wcsdup_local(const wchar_t *src) {
-    if (!src) return NULL;
-    size_t len = wcslen(src);
-    wchar_t *copy = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
-    if (!copy) return NULL;
-    memcpy(copy, src, (len + 1) * sizeof(wchar_t));
-    return copy;
-}
-
 static ProcessState *find_process_state(AppState *app, const wchar_t *target, bool create) {
     return process_runtime_find(&app->process_runtime, target, create);
 }
@@ -495,29 +376,25 @@ static bool sync_categories(AppState *app) {
 
 static void refresh_category_combo(AppState *app) {
     int i;
-    if (!app || !app->category_combo) return;
+    if (!app || !category_combo_handle(&app->category_combo)) return;
 
-    SendMessageW(app->category_combo, WM_SETREDRAW, FALSE, 0);
-    SendMessageW(app->category_combo, CB_RESETCONTENT, 0, 0);
-    SendMessageW(app->category_combo, CB_ADDSTRING, 0, (LPARAM)L"Jump to category\x2026");
+    category_combo_begin_update(&app->category_combo);
+    category_combo_add_item(&app->category_combo, L"Jump to category\x2026");
     for (i = 0; i < app->category_count; ++i) {
-        SendMessageW(app->category_combo, CB_ADDSTRING, 0, (LPARAM)app->categories[i].name);
+        category_combo_add_item(&app->category_combo, app->categories[i].name);
     }
-    SendMessageW(app->category_combo, CB_SETCURSEL, 0, 0);
-    SendMessageW(app->category_combo, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(app->category_combo, NULL, FALSE);
+    category_combo_end_update(&app->category_combo);
 }
 
 static void position_category_combo(AppState *app) {
     int width;
     int left;
-    if (!app || !app->category_combo) return;
+    if (!app || !category_combo_handle(&app->category_combo)) return;
 
     width = min_i(CATEGORY_COMBO_W, max_i(150, app->form_w - MARGIN * 2));
     left = max_i(MARGIN, app->form_w - MARGIN - width);
-    SetWindowPos(app->category_combo, NULL, left, CATEGORY_COMBO_TOP, width, CATEGORY_COMBO_H,
-                 SWP_NOACTIVATE | SWP_NOZORDER);
-    InvalidateRect(app->category_combo, NULL, FALSE);
+    category_combo_position(&app->category_combo, left, CATEGORY_COMBO_TOP,
+                            width, CATEGORY_COMBO_H);
 }
 
 static int get_scroll_area_right(const AppState *app) {
@@ -737,37 +614,24 @@ static void recalc_layout(AppState *app, int client_w, int client_h) {
         int footer_y = app->form_h - app->footer_h;
         int button_top = footer_y + ((app->footer_h == FOOTER_H_TALL) ? 32 : 7);
         int button_left = app->form_w - footer_buttons_w;
-        app->btn_new_card.rect.left = button_left;
-        app->btn_new_card.rect.top = button_top;
-        app->btn_new_card.rect.right = app->btn_new_card.rect.left + BTN_NEW_CARD_W;
-        app->btn_new_card.rect.bottom = app->btn_new_card.rect.top + BTN_H;
-        app->btn_new_card.label = L"New Card";
+        footer_button_layout(&app->btn_new_card, button_left, button_top,
+                             BTN_NEW_CARD_W, BTN_H, L"New Card");
 
         button_left = app->btn_new_card.rect.right + 16;
-        app->btn_new_category.rect.left = button_left;
-        app->btn_new_category.rect.top = button_top;
-        app->btn_new_category.rect.right = app->btn_new_category.rect.left + BTN_NEW_CATEGORY_W;
-        app->btn_new_category.rect.bottom = app->btn_new_category.rect.top + BTN_H;
-        app->btn_new_category.label = L"New Category";
+        footer_button_layout(&app->btn_new_category, button_left, button_top,
+                             BTN_NEW_CATEGORY_W, BTN_H, L"New Category");
 
         button_left = app->btn_new_category.rect.right + 16;
-        app->btn_collapse_all.rect.left = button_left;
-        app->btn_collapse_all.rect.top = button_top;
-        app->btn_collapse_all.rect.right = app->btn_collapse_all.rect.left + BTN_COLLAPSE_ALL_W;
-        app->btn_collapse_all.rect.bottom = app->btn_collapse_all.rect.top + BTN_H;
-        app->btn_collapse_all.label = L"Collapse All";
+        footer_button_layout(&app->btn_collapse_all, button_left, button_top,
+                             BTN_COLLAPSE_ALL_W, BTN_H, L"Collapse All");
 
-        app->btn_edit.rect.left = app->btn_collapse_all.rect.right + 16;
-        app->btn_edit.rect.top = button_top;
-        app->btn_edit.rect.right = app->btn_edit.rect.left + BTN_EDIT_W;
-        app->btn_edit.rect.bottom = app->btn_edit.rect.top + BTN_H;
-        app->btn_edit.label = L"Edit Config";
+        button_left = app->btn_collapse_all.rect.right + 16;
+        footer_button_layout(&app->btn_edit, button_left, button_top,
+                             BTN_EDIT_W, BTN_H, L"Edit Config");
 
-        app->btn_reload.rect.left = app->btn_edit.rect.right + 16;
-        app->btn_reload.rect.top = button_top;
-        app->btn_reload.rect.right = app->btn_reload.rect.left + BTN_RELOAD_W;
-        app->btn_reload.rect.bottom = app->btn_reload.rect.top + BTN_H;
-        app->btn_reload.label = L"Reload Config";
+        button_left = app->btn_edit.rect.right + 16;
+        footer_button_layout(&app->btn_reload, button_left, button_top,
+                             BTN_RELOAD_W, BTN_H, L"Reload Config");
     }
 }
 
@@ -819,13 +683,6 @@ static void reconcile_background_states(AppState *app) {
     web_status_runtime_start_all(&app->web_status_runtime, &app->entries);
     sample_process_states(app);
     sample_live_card_states(app);
-}
-
-static void discard_pending_script_edit(PendingScriptEdit *pending) {
-    if (!pending) return;
-    free_script_lines(pending->original_lines, pending->original_count);
-    free_script_lines(pending->updated_lines, pending->updated_count);
-    memset(pending, 0, sizeof(*pending));
 }
 
 static bool begin_entry_transaction(AppState *app, EntryTransaction *backup) {
@@ -887,8 +744,8 @@ static bool shell_open_card_target(HWND hwnd, const Entry *entry, const wchar_t 
 static void post_run_notify(HWND target, UINT message, const Entry *entry) {
     RunNotify *notify = (RunNotify *)calloc(1, sizeof(*notify));
     if (!notify) return;
-    notify->title = wcsdup_local(entry->title ? entry->title : L"");
-    notify->category = wcsdup_local(entry_category_name(entry));
+    notify->title = wide_string_duplicate(entry->title ? entry->title : L"");
+    notify->category = wide_string_duplicate(entry_category_name(entry));
     if (!notify->title || !notify->category ||
         !PostMessageW(target, message, 0, (LPARAM)notify)) {
         free(notify->title);
@@ -957,26 +814,6 @@ static void update_window_size_and_position(AppState *app) {
     x = (sw - ww) / 2;
     y = (sh - wh) / 2;
     SetWindowPos(app->hwnd, NULL, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
-}
-
-static void draw_footer_button(HDC hdc, const AppState *app, const FooterButton *btn) {
-    HBRUSH brush = CreateSolidBrush(btn->hovered ? app->colors.card_hover_background : app->colors.card_background);
-    HPEN pen = CreatePen(PS_SOLID, 1, app->colors.interface_border);
-    HGDIOBJ old_brush = SelectObject(hdc, brush);
-    HGDIOBJ old_pen = SelectObject(hdc, pen);
-    Rectangle(hdc, btn->rect.left, btn->rect.top, btn->rect.right, btn->rect.bottom);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    DeleteObject(brush);
-    DeleteObject(pen);
-
-    {
-        RECT text_rect = btn->rect;
-        if (btn->pressed) OffsetRect(&text_rect, 1, 1);
-        draw_text_line(hdc, btn->label, text_rect, app->font_small,
-                       btn->hovered ? app->colors.primary_text : app->colors.muted_text,
-                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
 }
 
 static void draw_monitor_content(HDC hdc, const AppState *app, const Entry *entry,
@@ -1313,11 +1150,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         draw_text_line(memdc, status, r, app->font_small, app->colors.muted_text, DT_LEFT | DT_SINGLELINE);
     }
 
-    if (app->search_active) {
+    if (app->search.active) {
         RECT box = {client.right - MARGIN - 220, 17, client.right - MARGIN, 43};
-        bool has_match = (app->search_match_card >= 0);
+        bool has_match = (app->search.match_index >= 0);
         HBRUSH box_brush = CreateSolidBrush(app->colors.card_background);
-        HPEN box_pen = CreatePen(PS_SOLID, 1, has_match || app->search_text[0] == L'\0' ? app->colors.primary_accent : app->colors.interface_border);
+        HPEN box_pen = CreatePen(PS_SOLID, 1, has_match || app->search.text[0] == L'\0' ? app->colors.primary_accent : app->colors.interface_border);
         HGDIOBJ old_brush = SelectObject(memdc, box_brush);
         HGDIOBJ old_pen = SelectObject(memdc, box_pen);
         wchar_t label[160];
@@ -1329,11 +1166,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
         DeleteObject(box_brush);
         DeleteObject(box_pen);
 
-        if (app->search_text[0] == L'\0') {
+        if (app->search.text[0] == L'\0') {
             swprintf(label, ARRAY_COUNT(label), L"Search\x2026 (Esc to cancel)");
             draw_text_line(memdc, label, text_rect, app->font_small, app->colors.muted_text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         } else {
-            swprintf(label, ARRAY_COUNT(label), L"%ls%ls", app->search_text, has_match ? L"" : L"  (no match)");
+            swprintf(label, ARRAY_COUNT(label), L"%ls%ls", app->search.text, has_match ? L"" : L"  (no match)");
             draw_text_line(memdc, label, text_rect, app->font_small,
                            has_match ? app->colors.primary_text : app->colors.muted_text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         }
@@ -1458,7 +1295,7 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             FillRect(memdc, &indicator, app->brush_accent);
         }
 
-        if (app->search_active && app->search_match_card == i) {
+        if (app->search.active && app->search.match_index == i) {
             HPEN match_pen = CreatePen(PS_SOLID, 2, app->colors.primary_accent);
             HBRUSH old_brush = (HBRUSH)SelectObject(memdc, GetStockObject(NULL_BRUSH));
             HPEN old_pen = (HPEN)SelectObject(memdc, match_pen);
@@ -1646,11 +1483,11 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                        app->colors.muted_text, DT_LEFT | DT_SINGLELINE);
     }
 
-    draw_footer_button(memdc, app, &app->btn_new_card);
-    draw_footer_button(memdc, app, &app->btn_new_category);
-    draw_footer_button(memdc, app, &app->btn_collapse_all);
-    draw_footer_button(memdc, app, &app->btn_edit);
-    draw_footer_button(memdc, app, &app->btn_reload);
+    footer_button_draw(memdc, &app->btn_new_card, &app->colors, app->font_small);
+    footer_button_draw(memdc, &app->btn_new_category, &app->colors, app->font_small);
+    footer_button_draw(memdc, &app->btn_collapse_all, &app->colors, app->font_small);
+    footer_button_draw(memdc, &app->btn_edit, &app->colors, app->font_small);
+    footer_button_draw(memdc, &app->btn_reload, &app->colors, app->font_small);
 
     if (app->max_scroll > 0) {
         RECT thumb_rect;
@@ -1921,11 +1758,11 @@ static bool auto_scroll_active_drag(AppState *app) {
 }
 
 static int hit_test_footer_button(const AppState *app, int x, int y) {
-    if (point_in_rect_xy(app->btn_collapse_all.rect, x, y)) return 1;
-    if (point_in_rect_xy(app->btn_edit.rect, x, y)) return 2;
-    if (point_in_rect_xy(app->btn_reload.rect, x, y)) return 3;
-    if (point_in_rect_xy(app->btn_new_category.rect, x, y)) return 4;
-    if (point_in_rect_xy(app->btn_new_card.rect, x, y)) return 5;
+    if (footer_button_contains(&app->btn_collapse_all, x, y)) return 1;
+    if (footer_button_contains(&app->btn_edit, x, y)) return 2;
+    if (footer_button_contains(&app->btn_reload, x, y)) return 3;
+    if (footer_button_contains(&app->btn_new_category, x, y)) return 4;
+    if (footer_button_contains(&app->btn_new_card, x, y)) return 5;
     return 0;
 }
 
@@ -2352,7 +2189,7 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry,
                                     &pending_script->original_count) ||
             !read_script_file_lines(full_path, &entry->script_lines, &entry->script_count)) {
             show_error_box(L"LaunchBox Error", L"Failed to read script file for editing.");
-            discard_pending_script_edit(pending_script);
+            pending_script_edit_cleanup(pending_script);
             free_entry(&original);
             return false;
         }
@@ -2375,7 +2212,7 @@ static bool edit_entry_via_dialog(AppState *app, Entry *entry,
             free(entry->script_lines);
             entry->script_lines = NULL;
             entry->script_count = 0;
-            discard_pending_script_edit(pending_script);
+            pending_script_edit_cleanup(pending_script);
         }
     }
     if (!confirmed) {
@@ -2408,7 +2245,7 @@ static void edit_entry_at(AppState *app, int index) {
                                  pending_script.updated_count)) {
         show_error_box(L"LaunchBox Error", L"Failed to save script file. The change was rolled back.");
         rollback_entry_transaction(app, &backup);
-        discard_pending_script_edit(&pending_script);
+        pending_script_edit_cleanup(&pending_script);
         return;
     }
     if (!commit_entry_transaction(app, &backup) && pending_script.active &&
@@ -2417,7 +2254,7 @@ static void edit_entry_at(AppState *app, int index) {
         show_error_box(L"LaunchBox Error",
                        L"The config was rolled back, but the original script file could not be restored.");
     }
-    discard_pending_script_edit(&pending_script);
+    pending_script_edit_cleanup(&pending_script);
 }
 
 static void new_card_with_category(AppState *app, const wchar_t *category_name) {
@@ -2429,12 +2266,12 @@ static void new_card_with_category(AppState *app, const wchar_t *category_name) 
     if (!app) return;
 
     memset(&entry, 0, sizeof(entry));
-    entry.category = wcsdup_local(category_name);
-    entry.title = wcsdup_local(L"");
-    entry.description = wcsdup_local(L"");
-    entry.command = wcsdup_local(L"");
-    entry.arguments = wcsdup_local(L"");
-    entry.working_directory = wcsdup_local(L"");
+    entry.category = wide_string_duplicate(category_name);
+    entry.title = wide_string_duplicate(L"");
+    entry.description = wide_string_duplicate(L"");
+    entry.command = wide_string_duplicate(L"");
+    entry.arguments = wide_string_duplicate(L"");
+    entry.working_directory = wide_string_duplicate(L"");
     entry.keep_open = true;
     if (!entry.category || !entry.title || !entry.description || !entry.command ||
         !entry.arguments || !entry.working_directory) {
@@ -2511,7 +2348,7 @@ static void duplicate_entry_at(AppState *app, int index) {
         return;
     }
     free(copy.title);
-    copy.title = wcsdup_local(title_copy);
+    copy.title = wide_string_duplicate(title_copy);
     copy.sort_order = -1;
     if (!copy.title) {
         free_entry(&copy);
@@ -2811,295 +2648,53 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
 }
 
 static void search_update_match(AppState *app) {
-    int i;
     int category_index;
 
-    app->search_match_card = -1;
-    if (app->search_text[0] == L'\0') return;
+    if (card_search_update_match(&app->search, &app->entries) < 0) return;
 
-    for (i = 0; i < app->entries.count; ++i) {
-        if (StrStrIW(app->entries.items[i].title, app->search_text) != NULL) {
-            app->search_match_card = i;
-            break;
-        }
-    }
-    if (app->search_match_card < 0) return;
-
-    category_index = find_category_index(app, entry_category_name(&app->entries.items[app->search_match_card]));
+    category_index = find_category_index(
+        app, entry_category_name(&app->entries.items[app->search.match_index]));
     if (category_index >= 0 && app->categories[category_index].collapsed) {
         app->categories[category_index].collapsed = false;
         recalc_layout(app, app->form_w, app->form_h);
     }
-    scroll_card_into_view(app, app->search_match_card);
+    scroll_card_into_view(app, app->search.match_index);
 }
 
 static void search_begin(AppState *app) {
-    app->search_active = true;
-    app->search_text[0] = L'\0';
-    app->search_match_card = -1;
-    if (app->category_combo) ShowWindow(app->category_combo, SW_HIDE);
+    card_search_begin(&app->search);
+    category_combo_show(&app->category_combo, false);
 }
 
 static void search_end(AppState *app) {
-    app->search_active = false;
-    app->search_text[0] = L'\0';
-    app->search_match_card = -1;
-    if (app->category_combo) ShowWindow(app->category_combo, SW_SHOW);
-}
-
-static wchar_t *get_category_combo_item_text(HWND combo, int item) {
-    LRESULT length;
-    wchar_t *text;
-
-    if (item == CB_ERR) return NULL;
-    length = SendMessageW(combo, CB_GETLBTEXTLEN, item, 0);
-    if (length == CB_ERR) return NULL;
-
-    text = (wchar_t *)calloc((size_t)length + 1, sizeof(wchar_t));
-    if (text) SendMessageW(combo, CB_GETLBTEXT, item, (LPARAM)text);
-    return text;
-}
-
-static void draw_category_combo_control(HWND hwnd, HDC hdc, AppState *app) {
-    RECT rect;
-    RECT text_rect;
-    RECT button_rect;
-    int selection;
-    wchar_t *text_value;
-    bool active;
-    HBRUSH arrow_brush;
-    HPEN arrow_pen;
-    HGDIOBJ old_brush;
-    HGDIOBJ old_pen;
-    HGDIOBJ old_font;
-    POINT arrow[3];
-    int arrow_x;
-    int arrow_y;
-
-    GetClientRect(hwnd, &rect);
-    active = GetFocus() == hwnd || SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
-    FillRect(hdc, &rect, app->brush_bg_card);
-    FrameRect(hdc, &rect, active ? app->brush_accent : app->brush_border);
-
-    button_rect = rect;
-    button_rect.left = max_i(rect.left, rect.right - CATEGORY_COMBO_BUTTON_W);
-    FillRect(hdc, &button_rect, active ? app->brush_bg_card_hov : app->brush_bg_card);
-    {
-        HPEN divider = CreatePen(PS_SOLID, 1, app->colors.interface_border);
-        HGDIOBJ old_divider = SelectObject(hdc, divider);
-        MoveToEx(hdc, button_rect.left, button_rect.top + 4, NULL);
-        LineTo(hdc, button_rect.left, button_rect.bottom - 4);
-        SelectObject(hdc, old_divider);
-        DeleteObject(divider);
-    }
-
-    selection = (int)SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
-    text_value = get_category_combo_item_text(hwnd, selection);
-    if (text_value) {
-        text_rect = rect;
-        text_rect.left += 9;
-        text_rect.right = button_rect.left - 5;
-        old_font = SelectObject(hdc, app->font_card_title);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, selection == 0 ? app->colors.muted_text : app->colors.primary_text);
-        DrawTextW(hdc, text_value, -1, &text_rect,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        SelectObject(hdc, old_font);
-        free(text_value);
-    }
-
-    arrow_x = (button_rect.left + button_rect.right) / 2;
-    arrow_y = (button_rect.top + button_rect.bottom) / 2 + 1;
-    arrow[0].x = arrow_x - 4;
-    arrow[0].y = arrow_y - 2;
-    arrow[1].x = arrow_x + 4;
-    arrow[1].y = arrow_y - 2;
-    arrow[2].x = arrow_x;
-    arrow[2].y = arrow_y + 3;
-    arrow_brush = CreateSolidBrush(app->colors.muted_text);
-    arrow_pen = CreatePen(PS_SOLID, 1, app->colors.muted_text);
-    old_brush = SelectObject(hdc, arrow_brush);
-    old_pen = SelectObject(hdc, arrow_pen);
-    Polygon(hdc, arrow, ARRAY_COUNT(arrow));
-    SelectObject(hdc, old_pen);
-    SelectObject(hdc, old_brush);
-    DeleteObject(arrow_pen);
-    DeleteObject(arrow_brush);
-}
-
-static void paint_category_combo_buffered(HWND hwnd, HDC hdc, AppState *app) {
-    RECT rect;
-    HDC memdc;
-    HBITMAP bitmap = NULL;
-    HGDIOBJ old_bitmap = NULL;
-
-    GetClientRect(hwnd, &rect);
-    memdc = CreateCompatibleDC(hdc);
-    if (memdc) bitmap = CreateCompatibleBitmap(hdc, rect.right, rect.bottom);
-    if (bitmap) old_bitmap = SelectObject(memdc, bitmap);
-
-    if (memdc && bitmap && old_bitmap) {
-        draw_category_combo_control(hwnd, memdc, app);
-        BitBlt(hdc, 0, 0, rect.right, rect.bottom, memdc, 0, 0, SRCCOPY);
-        SelectObject(memdc, old_bitmap);
-    } else {
-        draw_category_combo_control(hwnd, hdc, app);
-    }
-
-    if (bitmap) DeleteObject(bitmap);
-    if (memdc) DeleteDC(memdc);
-}
-
-static LRESULT CALLBACK category_combo_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                                 UINT_PTR subclass_id, DWORD_PTR ref_data) {
-    AppState *app = (AppState *)ref_data;
-    (void)subclass_id;
-
-    switch (msg) {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_PAINT: {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
-            paint_category_combo_buffered(hwnd, hdc, app);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        case WM_PRINTCLIENT:
-            draw_category_combo_control(hwnd, (HDC)wParam, app);
-            return 0;
-        case WM_SETFOCUS:
-        case WM_KILLFOCUS:
-        case WM_LBUTTONDOWN:
-        case WM_LBUTTONUP:
-        case CB_SHOWDROPDOWN: {
-            LRESULT result = DefSubclassProc(hwnd, msg, wParam, lParam);
-            InvalidateRect(hwnd, NULL, FALSE);
-            return result;
-        }
-        case WM_NCDESTROY:
-            RemoveWindowSubclass(hwnd, category_combo_subclass, IDC_CATEGORY_COMBO);
-            break;
-    }
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
-}
-
-static LRESULT CALLBACK category_combo_list_subclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
-                                                      UINT_PTR subclass_id, DWORD_PTR ref_data) {
-    AppState *app = (AppState *)ref_data;
-    if (msg == WM_ERASEBKGND) {
-        RECT rect;
-        GetClientRect(hwnd, &rect);
-        FillRect((HDC)wParam, &rect, app->brush_bg_card);
-        return 1;
-    }
-    if (msg == WM_NCDESTROY) {
-        RemoveWindowSubclass(hwnd, category_combo_list_subclass, subclass_id);
-    }
-    return DefSubclassProc(hwnd, msg, wParam, lParam);
+    card_search_end(&app->search);
+    category_combo_show(&app->category_combo, true);
 }
 
 static void jump_to_selected_category(AppState *app) {
     int selection;
     int category_index;
 
-    selection = (int)SendMessageW(app->category_combo, CB_GETCURSEL, 0, 0);
-    category_index = selection - 1; /* Item zero is the prompt. */
+    selection = category_combo_selected_item(&app->category_combo);
+    category_index = category_combo_item_to_category_index(selection);
     if (category_index >= 0 && category_index < app->category_count) {
         set_scroll_y(app, app->categories[category_index].rect.top - MARGIN);
         InvalidateRect(app->hwnd, NULL, FALSE);
     }
 
-    SendMessageW(app->category_combo, CB_SETCURSEL, 0, 0);
+    category_combo_reset_selection(&app->category_combo);
     SetFocus(app->hwnd);
 }
 
-static void paint_category_combo_item(HDC hdc, const RECT *rect, AppState *app,
-                                      const wchar_t *text, UINT item_id, UINT state) {
-    RECT text_rect = *rect;
-    HBRUSH background = (state & ODS_SELECTED) ? app->brush_bg_card_hov : app->brush_bg_card;
-    COLORREF text_color = (item_id == 0) ? app->colors.muted_text : app->colors.primary_text;
-    HGDIOBJ old_font;
-
-    FillRect(hdc, rect, background);
-    old_font = SelectObject(hdc, app->font_card_title);
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, text_color);
-    text_rect.left += 8;
-    text_rect.right -= 6;
-    DrawTextW(hdc, text, -1, &text_rect,
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-    SelectObject(hdc, old_font);
-}
-
-static bool draw_category_combo_item(AppState *app, const DRAWITEMSTRUCT *draw) {
-    wchar_t *text;
-    RECT paint_rect;
-    HDC paint_dc;
-    HDC memdc = NULL;
-    HBITMAP bitmap = NULL;
-    HGDIOBJ old_bitmap = NULL;
-    int width;
-    int height;
-
-    if (!draw || draw->CtlID != IDC_CATEGORY_COMBO || draw->itemID == (UINT)-1) return false;
-    paint_rect = draw->rcItem;
-    paint_dc = draw->hDC;
-
-    text = get_category_combo_item_text(draw->hwndItem, (int)draw->itemID);
-    if (!text) return true;
-
-    width = draw->rcItem.right - draw->rcItem.left;
-    height = draw->rcItem.bottom - draw->rcItem.top;
-    if (width > 0 && height > 0) {
-        memdc = CreateCompatibleDC(draw->hDC);
-        if (memdc) bitmap = CreateCompatibleBitmap(draw->hDC, width, height);
-        if (bitmap) old_bitmap = SelectObject(memdc, bitmap);
-        if (memdc && bitmap && old_bitmap) {
-            paint_dc = memdc;
-            SetRect(&paint_rect, 0, 0, width, height);
-        }
-    }
-
-    paint_category_combo_item(paint_dc, &paint_rect, app, text, draw->itemID, draw->itemState);
-    if (paint_dc == memdc) {
-        BitBlt(draw->hDC, draw->rcItem.left, draw->rcItem.top, width, height, memdc, 0, 0, SRCCOPY);
-        SelectObject(memdc, old_bitmap);
-    }
-
-    if (bitmap) DeleteObject(bitmap);
-    if (memdc) DeleteDC(memdc);
-    free(text);
-    return true;
-}
-
 static bool create_category_combo(AppState *app, HINSTANCE instance) {
-    COMBOBOXINFO combo_info;
-    HWND combo;
-
-    combo = CreateWindowExW(0, WC_COMBOBOXW, L"",
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST |
-                            CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
-                            0, 0, CATEGORY_COMBO_W, CATEGORY_COMBO_H,
-                            app->hwnd, (HMENU)(INT_PTR)IDC_CATEGORY_COMBO, instance, NULL);
-    if (!combo) return false;
-    app->category_combo = combo;
-
-    if (!SetWindowSubclass(combo, category_combo_subclass, IDC_CATEGORY_COMBO, (DWORD_PTR)app)) {
-        DestroyWindow(combo);
-        app->category_combo = NULL;
-        return false;
-    }
-
-    memset(&combo_info, 0, sizeof(combo_info));
-    combo_info.cbSize = sizeof(combo_info);
-    if (GetComboBoxInfo(combo, &combo_info) && combo_info.hwndList) {
-        SetWindowSubclass(combo_info.hwndList, category_combo_list_subclass,
-                          CATEGORY_COMBO_LIST_SUBCLASS_ID, (DWORD_PTR)app);
-    }
-
-    SendMessageW(combo, WM_SETFONT, (WPARAM)app->font_card_title, TRUE);
-    SendMessageW(combo, CB_SETITEMHEIGHT, (WPARAM)-1, CATEGORY_COMBO_ITEM_H);
+    if (!category_combo_create(&app->category_combo, app->hwnd, instance,
+                               IDC_CATEGORY_COMBO, CATEGORY_COMBO_LIST_SUBCLASS_ID,
+                               CATEGORY_COMBO_W, CATEGORY_COMBO_H,
+                               CATEGORY_COMBO_ITEM_H, CATEGORY_COMBO_BUTTON_W,
+                               app->font_card_title, app->brush_bg_card,
+                               app->brush_bg_card_hov, app->brush_border,
+                               app->brush_accent, app->colors.interface_border,
+                               app->colors.muted_text, app->colors.primary_text)) return false;
     refresh_category_combo(app);
     position_category_combo(app);
     return true;
@@ -3311,7 +2906,8 @@ static LRESULT handle_left_button_up(HWND hwnd, AppState *app, LPARAM lParam) {
     if (was_dragging) return 0;
     if (was_card_dragging) {
         if (pressed_card >= 0 && card_drag_target_card >= 0) {
-            wchar_t *target_category = wcsdup_local(entry_category_name(&app->entries.items[card_drag_target_card]));
+            wchar_t *target_category = wide_string_duplicate(
+                entry_category_name(&app->entries.items[card_drag_target_card]));
             if (target_category) {
                 if (wcscmp(entry_category_name(&app->entries.items[pressed_card]), target_category) != 0) {
                     move_entry_to_category(app, pressed_card, target_category);
@@ -3411,23 +3007,21 @@ static LRESULT handle_timer(HWND hwnd, AppState *app, WPARAM wParam, LPARAM lPar
 }
 
 static LRESULT handle_key_down(HWND hwnd, AppState *app, WPARAM wParam, LPARAM lParam) {
-    if (app->search_active) {
+    if (app->search.active) {
         if (wParam == VK_ESCAPE) {
             search_end(app);
             InvalidateRect(hwnd, NULL, FALSE);
             return 0;
         }
         if (wParam == VK_RETURN) {
-            int match = app->search_match_card;
+            int match = app->search.match_index;
             search_end(app);
             InvalidateRect(hwnd, NULL, FALSE);
             if (match >= 0) launch_card_at(app, hwnd, match, false);
             return 0;
         }
         if (wParam == VK_BACK) {
-            size_t len = wcslen(app->search_text);
-            if (len > 0) {
-                app->search_text[len - 1] = L'\0';
+            if (card_search_backspace(&app->search)) {
                 search_update_match(app);
             } else {
                 search_end(app);
@@ -3459,7 +3053,7 @@ static LRESULT handle_key_down(HWND hwnd, AppState *app, WPARAM wParam, LPARAM l
 
 static LRESULT handle_char(HWND hwnd, AppState *app, WPARAM wParam) {
     if (wParam < 0x20) return 0;
-    if (!app->search_active) {
+    if (!app->search.active) {
         /* A leading space launches the hovered card (handled in
            WM_KEYDOWN) rather than starting a search; '/' opens an
            empty search box without being inserted into it. */
@@ -3471,14 +3065,7 @@ static LRESULT handle_char(HWND hwnd, AppState *app, WPARAM wParam) {
         }
         search_begin(app);
     }
-    {
-        size_t len = wcslen(app->search_text);
-        if (len + 1 < ARRAY_COUNT(app->search_text)) {
-            app->search_text[len] = (wchar_t)wParam;
-            app->search_text[len + 1] = L'\0';
-            search_update_match(app);
-        }
-    }
+    if (card_search_append(&app->search, (wchar_t)wParam)) search_update_match(app);
     InvalidateRect(hwnd, NULL, FALSE);
     return 0;
 }
@@ -3502,7 +3089,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_DRAWITEM: {
             DRAWITEMSTRUCT *draw = (DRAWITEMSTRUCT *)lParam;
-            if (draw_category_combo_item(app, draw)) return TRUE;
+            if (category_combo_draw_item(&app->category_combo, draw)) return TRUE;
             return DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         case WM_CTLCOLORLISTBOX:
@@ -3746,7 +3333,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     g_app.flash_card = -1;
     g_app.context_menu_card = -1;
     g_app.context_menu_category = -1;
-    g_app.search_match_card = -1;
+    card_search_initialize(&g_app.search);
     g_app.card_drag_target_category = -1;
     g_app.card_drag_target_card = -1;
     palette_init(&g_app.colors);

@@ -1,0 +1,99 @@
+#ifndef LAUNCHER_APP_STATE_H
+#define LAUNCHER_APP_STATE_H
+
+#include <windows.h>
+
+#include "entry.h"
+#include "layout.h"
+#include "live_card_runtime.h"
+#include "monitor_state.h"
+#include "palette.h"
+#include "process_runtime.h"
+#include "web_status_runtime.h"
+#include "runtime/running_tracker.h"
+#include "runtime/single_instance.h"
+#include "ui/category_combo.h"
+#include "ui/card_search.h"
+#include "ui/footer_button.h"
+#include "ui/icon_cache.h"
+
+typedef struct AppState {
+    HWND hwnd;
+    CategoryCombo category_combo;
+    SingleInstance single_instance;
+    wchar_t exe_path[MAX_PATH];
+    wchar_t config_path[MAX_PATH];
+    wchar_t config_name[MAX_PATH];
+    wchar_t state_path[MAX_PATH];
+    wchar_t scripts_dir[MAX_PATH];
+    Palette colors;
+    EntryList entries;
+    CardVisual *cards;
+    CategoryVisual *categories;
+    int category_count;
+    int cols;
+    int rows;
+    int form_w;
+    int form_h;
+    int card_w;
+    int category_h;
+    int category_font_h;
+    int footer_h;
+    int grid_content_h;
+    int scroll_h;
+    int max_scroll;
+    int scroll_y;
+    RECT scroll_track_rect;
+    bool scroll_dragging;
+    int scroll_drag_offset;
+    int hover_category;
+    int hover_card;
+    int pressed_category;
+    bool category_dragging;
+    int category_drag_start_y;
+    int category_drag_grab_x;
+    int category_drag_grab_y;
+    int pressed_card;
+    int card_drag_start_x;
+    int card_drag_start_y;
+    bool card_dragging;
+    int card_drag_target_category;
+    int card_drag_target_card;
+    bool card_drag_insert_after;
+    int card_drag_grab_x;
+    int card_drag_grab_y;
+    int last_mouse_x;
+    int last_mouse_y;
+    int flash_card;
+    int context_menu_card;
+    int context_menu_category;
+    CardSearch search;
+    RunningTracker running_tracker;
+    IconCache icon_cache;
+    MonitorState monitor;
+    ProcessRuntime process_runtime;
+    LiveCardRuntime live_card_runtime;
+    WebStatusRuntime web_status_runtime;
+    bool sounds_muted;
+    int startup_stage;
+    FooterButton btn_new_category;
+    FooterButton btn_new_card;
+    FooterButton btn_collapse_all;
+    FooterButton btn_edit;
+    FooterButton btn_reload;
+    HFONT font_title;
+    HFONT font_small;
+    HFONT font_admin_badge;
+    HFONT font_card_title;
+    HFONT font_category;
+    HFONT font_mono;
+    HBRUSH brush_bg_dark;
+    HBRUSH brush_bg_card;
+    HBRUSH brush_bg_card_hov;
+    HBRUSH brush_accent;
+    HBRUSH brush_admin_bg;
+    HBRUSH brush_admin_border;
+    HBRUSH brush_border;
+} AppState;
+
+#endif

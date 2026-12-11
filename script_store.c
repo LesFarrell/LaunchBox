@@ -1,17 +1,11 @@
 #include "script_store.h"
+#include "text/wide_string.h"
 
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
-
-static wchar_t *duplicate_text(const wchar_t *text) {
-    size_t length = wcslen(text);
-    wchar_t *copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) memcpy(copy, text, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 bool script_store_ensure_directory(const wchar_t *scripts_directory) {
     DWORD attributes;
@@ -54,7 +48,7 @@ wchar_t *script_store_unique_filename(const wchar_t *scripts_directory,
             !script_store_resolve_path(scripts_directory, name, full_path,
                                        ARRAY_COUNT(full_path))) return NULL;
         if (GetFileAttributesW(full_path) == INVALID_FILE_ATTRIBUTES) {
-            return duplicate_text(name);
+            return wide_string_duplicate(name);
         }
     }
     return NULL;

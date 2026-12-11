@@ -3,6 +3,7 @@
 
 #include "../script_io.h"
 #include "../script_store.h"
+#include "../text/wide_string.h"
 
 #include <windows.h>
 #include <stdlib.h>
@@ -10,16 +11,6 @@
 #include <wchar.h>
 
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
-
-static wchar_t *duplicate_text(const wchar_t *text) {
-    size_t length;
-    wchar_t *copy;
-    if (!text) text = L"";
-    length = wcslen(text);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) memcpy(copy, text, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 static bool title_from_path(const wchar_t *path, wchar_t *title, size_t count) {
     const wchar_t *base;
@@ -66,13 +57,13 @@ static bool initialize_entry(Entry *entry, const wchar_t *title,
                              const wchar_t *script_file) {
     memset(entry, 0, sizeof(*entry));
     entry->sort_order = -1;
-    entry->category = duplicate_text(L"General");
-    entry->title = duplicate_text(title);
-    entry->description = duplicate_text(description);
-    entry->command = duplicate_text(command);
-    entry->arguments = duplicate_text(L"");
-    entry->working_directory = duplicate_text(L"");
-    entry->script_file = duplicate_text(script_file);
+    entry->category = wide_string_duplicate(L"General");
+    entry->title = wide_string_duplicate_or_empty(title);
+    entry->description = wide_string_duplicate_or_empty(description);
+    entry->command = wide_string_duplicate_or_empty(command);
+    entry->arguments = wide_string_duplicate(L"");
+    entry->working_directory = wide_string_duplicate(L"");
+    entry->script_file = wide_string_duplicate_or_empty(script_file);
     entry->keep_open = true;
     if (!entry->category || !entry->title || !entry->description ||
         !entry->command || !entry->arguments || !entry->working_directory ||

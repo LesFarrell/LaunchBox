@@ -1,18 +1,9 @@
 #include "entry_category.h"
+#include "../text/wide_string.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-
-static wchar_t *duplicate_text(const wchar_t *text) {
-    size_t length;
-    wchar_t *copy;
-    if (!text) return NULL;
-    length = wcslen(text);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) memcpy(copy, text, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 const wchar_t *entry_category_name(const Entry *entry) {
     if (!entry || !entry->category || !entry->category[0]) {
@@ -24,7 +15,7 @@ const wchar_t *entry_category_name(const Entry *entry) {
 bool entry_category_assign(Entry *entry, const wchar_t *category_name) {
     wchar_t *replacement;
     if (!entry || !category_name || !category_name[0]) return false;
-    replacement = duplicate_text(category_name);
+    replacement = wide_string_duplicate(category_name);
     if (!replacement) return false;
     free(entry->category);
     entry->category = replacement;
@@ -42,7 +33,7 @@ bool entry_category_reassign_all(EntryList *entries, const wchar_t *from_name,
     if (!replacements) return false;
     for (index = 0; index < entries->count; ++index) {
         if (wcscmp(entry_category_name(&entries->items[index]), from_name) != 0) continue;
-        replacements[index] = duplicate_text(to_name);
+        replacements[index] = wide_string_duplicate(to_name);
         if (!replacements[index]) {
             int cleanup_index;
             for (cleanup_index = 0; cleanup_index < entries->count; ++cleanup_index) {
@@ -65,12 +56,12 @@ bool entry_category_build_default(const wchar_t *category_name, Entry *out_entry
     Entry defaults = {0};
     if (!category_name || !category_name[0] || !out_entry) return false;
     defaults.sort_order = -1;
-    defaults.category = duplicate_text(category_name);
-    defaults.title = duplicate_text(L"New Command");
-    defaults.description = duplicate_text(L"");
-    defaults.command = duplicate_text(L"");
-    defaults.arguments = duplicate_text(L"");
-    defaults.working_directory = duplicate_text(L"");
+    defaults.category = wide_string_duplicate(category_name);
+    defaults.title = wide_string_duplicate(L"New Command");
+    defaults.description = wide_string_duplicate(L"");
+    defaults.command = wide_string_duplicate(L"");
+    defaults.arguments = wide_string_duplicate(L"");
+    defaults.working_directory = wide_string_duplicate(L"");
     defaults.keep_open = true;
     if (!defaults.category || !defaults.title || !defaults.description ||
         !defaults.command || !defaults.arguments || !defaults.working_directory) {

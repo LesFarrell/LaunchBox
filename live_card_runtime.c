@@ -1,6 +1,7 @@
 #include "live_card_runtime.h"
 
 #include "entry_kind.h"
+#include "text/wide_string.h"
 
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -36,16 +37,6 @@ typedef struct {
     LiveCardResult *result;
 } LiveCardRequest;
 
-static wchar_t *live_wcsdup(const wchar_t *source) {
-    size_t length;
-    wchar_t *copy;
-    if (!source) return NULL;
-    length = wcslen(source);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) wcscpy_s(copy, length + 1, source);
-    return copy;
-}
-
 LiveCardState *live_card_runtime_find(LiveCardRuntime *runtime, const wchar_t *type,
                                       const wchar_t *target, bool create) {
     int i;
@@ -67,8 +58,8 @@ LiveCardState *live_card_runtime_find(LiveCardRuntime *runtime, const wchar_t *t
     }
     state = &runtime->items[runtime->count];
     memset(state, 0, sizeof(*state));
-    state->type = live_wcsdup(type);
-    state->target = live_wcsdup(target);
+    state->type = wide_string_duplicate(type);
+    state->target = wide_string_duplicate(target);
     if (!state->type || !state->target) {
         free(state->type);
         free(state->target);
@@ -268,8 +259,8 @@ static void start_live_card_fetch(LiveCardRuntime *runtime, LiveCardState *state
     request->result = result;
     result->request_generation = ++runtime->next_request_generation;
     state->request_generation = result->request_generation;
-    request->type = live_wcsdup(state->type);
-    request->target = live_wcsdup(state->target);
+    request->type = wide_string_duplicate(state->type);
+    request->target = wide_string_duplicate(state->target);
     if (!request->type || !request->target) {
         free(result);
         free(request->type);

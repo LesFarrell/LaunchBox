@@ -49,9 +49,13 @@ local application_sources = {
     "runtime/entry_launcher.c",
     "runtime/process_control.c",
     "runtime/single_instance.c",
+    "scripts/pending_script_edit.c",
     "ui/icon_cache.c",
     "ui/text_rendering.c",
     "ui/monitor_graph.c",
+    "ui/category_combo.c",
+    "ui/footer_button.c",
+    "ui/card_search.c",
     "ui/modal_message_loop.c",
     "ui/context_menu.c",
     "ui/text_prompt_dialog.c",
@@ -166,6 +170,28 @@ unit_test("text_rendering_tests", {
 
 unit_test("monitor_graph_tests", {
     "ui/monitor_graph_tests.c", "ui/monitor_graph.c"
+})
+
+unit_test("category_combo_tests", {
+    "ui/category_combo_tests.c", "ui/category_combo.c"
+})
+
+project "category_combo_tests"
+    links { "comctl32", "gdi32", "user32" }
+
+unit_test("footer_button_tests", {
+    "ui/footer_button_tests.c", "ui/footer_button.c", "ui/text_rendering.c"
+})
+
+project "footer_button_tests"
+    links { "gdi32", "user32" }
+
+unit_test("card_search_tests", {
+    "ui/card_search_tests.c", "ui/card_search.c"
+})
+
+unit_test("pending_script_edit_tests", {
+    "scripts/pending_script_edit_tests.c", "scripts/pending_script_edit.c", "script_io.c"
 })
 
 unit_test("elevated_script_pipe_tests", {

@@ -2,6 +2,7 @@
 
 #include "feed_parser.h"
 #include "web_client.h"
+#include "text/wide_string.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -42,16 +43,6 @@ typedef struct {
     wchar_t *url;
     WebsiteResult *result;
 } WebsiteRequest;
-
-static wchar_t *duplicate_wide_string(const wchar_t *source) {
-    size_t length;
-    wchar_t *copy;
-    if (!source) return NULL;
-    length = wcslen(source);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) memcpy(copy, source, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 static bool entry_is_website_card(const Entry *entry) {
     return entry && entry->card_type &&
@@ -183,7 +174,7 @@ static WebsiteState *find_or_add_website(WebStatusRuntime *runtime,
     }
     state = &runtime->websites[runtime->website_count];
     memset(state, 0, sizeof(*state));
-    state->url = duplicate_wide_string(url);
+    state->url = wide_string_duplicate(url);
     if (!state->url) return NULL;
     wcscpy_s(state->status, ARRAY_COUNT(state->status), L"Checking website...");
     runtime->website_count++;
@@ -242,7 +233,7 @@ void web_status_runtime_sync(WebStatusRuntime *runtime, const EntryList *entries
         }
         rss = &runtime->rss_feeds[runtime->rss_feed_count];
         memset(rss, 0, sizeof(*rss));
-        rss->url = duplicate_wide_string(url);
+        rss->url = wide_string_duplicate(url);
         if (!rss->url) continue;
         wcscpy_s(rss->status, ARRAY_COUNT(rss->status), L"Loading news feed...");
         runtime->rss_feed_count++;
@@ -286,7 +277,7 @@ void web_status_runtime_start_rss(WebStatusRuntime *runtime, RssState *rss) {
     request->result = result;
     result->request_generation = ++runtime->next_request_generation;
     rss->request_generation = result->request_generation;
-    request->url = duplicate_wide_string(rss->url);
+    request->url = wide_string_duplicate(rss->url);
     if (!request->url) {
         free(result);
         free(request);
@@ -327,7 +318,7 @@ static void start_website(WebStatusRuntime *runtime, WebsiteState *website) {
     request->result = result;
     result->request_generation = ++runtime->next_request_generation;
     website->request_generation = result->request_generation;
-    request->url = duplicate_wide_string(website->url);
+    request->url = wide_string_duplicate(website->url);
     if (!request->url) {
         free(result);
         free(request);

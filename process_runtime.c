@@ -2,6 +2,7 @@
 
 #include "process_match.h"
 #include "entry_kind.h"
+#include "text/wide_string.h"
 
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -17,16 +18,6 @@ typedef struct {
     DWORD count;
     DWORD pid;
 } ProcessSample;
-
-static wchar_t *process_wcsdup(const wchar_t *source) {
-    size_t length;
-    wchar_t *copy;
-    if (!source) return NULL;
-    length = wcslen(source);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) wcscpy_s(copy, length + 1, source);
-    return copy;
-}
 
 static ULONGLONG process_filetime_value(FILETIME value) {
     ULARGE_INTEGER combined;
@@ -57,7 +48,7 @@ ProcessState *process_runtime_find(ProcessRuntime *runtime, const wchar_t *targe
     }
     state = &runtime->items[runtime->count];
     memset(state, 0, sizeof(*state));
-    state->target = process_wcsdup(normalized);
+    state->target = wide_string_duplicate(normalized);
     if (!state->target) return NULL;
     runtime->count++;
     return state;

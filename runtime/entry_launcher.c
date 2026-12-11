@@ -5,6 +5,7 @@
 #include "launch_preparation.h"
 #include "../script_io.h"
 #include "../script_store.h"
+#include "../text/wide_string.h"
 
 #include <shellapi.h>
 #include <stdint.h>
@@ -21,17 +22,6 @@ typedef struct {
     EntryLaunchEventCallback event_callback;
     void *event_context;
 } EntryLaunchJob;
-
-static wchar_t *entry_launcher_wcsdup(const wchar_t *source) {
-    size_t length;
-    wchar_t *copy;
-    if (!source) return NULL;
-    length = wcslen(source);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (!copy) return NULL;
-    memcpy(copy, source, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 static void entry_launch_job_free(EntryLaunchJob *job) {
     if (!job) return;
@@ -123,7 +113,7 @@ static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
                 if (script_store_resolve_path(
                         job->scripts_directory, entry->script_file,
                         full_path, ARRAYSIZE(full_path))) {
-                    script_path = entry_launcher_wcsdup(full_path);
+                    script_path = wide_string_duplicate(full_path);
                 }
             }
             if (!script_path) goto cleanup;

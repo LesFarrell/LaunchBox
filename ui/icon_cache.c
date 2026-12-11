@@ -1,4 +1,5 @@
 #include "icon_cache.h"
+#include "../text/wide_string.h"
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -7,13 +8,6 @@ struct IconCacheItem {
     wchar_t *key;
     HICON icon;
 };
-
-static wchar_t *duplicate_key(const wchar_t *source) {
-    size_t length = wcslen(source);
-    wchar_t *copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) memcpy(copy, source, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 bool icon_cache_find(const IconCache *cache, const wchar_t *key, HICON *out_icon) {
     int index;
@@ -41,7 +35,7 @@ bool icon_cache_store(IconCache *cache, const wchar_t *key, HICON icon) {
         cache->capacity = capacity;
     }
 
-    key_copy = duplicate_key(key);
+    key_copy = wide_string_duplicate(key);
     if (!key_copy) {
         if (icon) DestroyIcon(icon);
         return false;

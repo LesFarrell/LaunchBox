@@ -1,5 +1,6 @@
 #include "json.h"
 #include "config/config_file_io.h"
+#include "text/wide_string.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -12,15 +13,6 @@ typedef struct {
     const char *cur;
 } JsonParser;
 
-static wchar_t *wcsdup_local(const wchar_t *src) {
-    if (!src) return NULL;
-    size_t len = wcslen(src);
-    wchar_t *copy = (wchar_t *)calloc(len + 1, sizeof(wchar_t));
-    if (!copy) return NULL;
-    memcpy(copy, src, (len + 1) * sizeof(wchar_t));
-    return copy;
-}
-
 static char *strdup_local(const char *src, size_t len) {
     char *copy = (char *)calloc(len + 1, 1);
     if (!copy) return NULL;
@@ -32,7 +24,7 @@ static char *strdup_local(const char *src, size_t len) {
 static wchar_t *utf8_to_wide_dup(const char *src) {
     if (!src) return NULL;
     int needed = MultiByteToWideChar(CP_UTF8, 0, src, -1, NULL, 0);
-    if (needed <= 0) return wcsdup_local(L"");
+    if (needed <= 0) return wide_string_duplicate(L"");
     wchar_t *dst = (wchar_t *)calloc((size_t)needed, sizeof(wchar_t));
     if (!dst) return NULL;
     MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, needed);
@@ -436,24 +428,24 @@ static bool parse_entry_object(JsonParser *p, Entry *entry) {
         if (consume_char(p, '}')) break;
         if (!consume_char(p, ',')) return false;
     }
-    if (!entry->category) entry->category = wcsdup_local(L"");
-    if (!entry->title) entry->title = wcsdup_local(L"");
-    if (!entry->description) entry->description = wcsdup_local(L"");
-    if (!entry->command) entry->command = wcsdup_local(L"");
-    if (!entry->arguments) entry->arguments = wcsdup_local(L"");
-    if (!entry->working_directory) entry->working_directory = wcsdup_local(L"");
-    if (!entry->script_file) entry->script_file = wcsdup_local(L"");
-    if (!entry->rss_url) entry->rss_url = wcsdup_local(L"");
-    if (!entry->card_type) entry->card_type = wcsdup_local(L"");
-    if (!entry->prompt_label) entry->prompt_label = wcsdup_local(L"");
-    if (!entry->prompt_default) entry->prompt_default = wcsdup_local(L"");
-    if (!entry->primary_label) entry->primary_label = wcsdup_local(L"");
-    if (!entry->secondary_label) entry->secondary_label = wcsdup_local(L"");
-    if (!entry->secondary_command) entry->secondary_command = wcsdup_local(L"");
-    if (!entry->secondary_arguments) entry->secondary_arguments = wcsdup_local(L"");
-    if (!entry->sound) entry->sound = wcsdup_local(L"");
-    if (!entry->success_sound) entry->success_sound = wcsdup_local(L"");
-    if (!entry->failure_sound) entry->failure_sound = wcsdup_local(L"");
+    if (!entry->category) entry->category = wide_string_duplicate(L"");
+    if (!entry->title) entry->title = wide_string_duplicate(L"");
+    if (!entry->description) entry->description = wide_string_duplicate(L"");
+    if (!entry->command) entry->command = wide_string_duplicate(L"");
+    if (!entry->arguments) entry->arguments = wide_string_duplicate(L"");
+    if (!entry->working_directory) entry->working_directory = wide_string_duplicate(L"");
+    if (!entry->script_file) entry->script_file = wide_string_duplicate(L"");
+    if (!entry->rss_url) entry->rss_url = wide_string_duplicate(L"");
+    if (!entry->card_type) entry->card_type = wide_string_duplicate(L"");
+    if (!entry->prompt_label) entry->prompt_label = wide_string_duplicate(L"");
+    if (!entry->prompt_default) entry->prompt_default = wide_string_duplicate(L"");
+    if (!entry->primary_label) entry->primary_label = wide_string_duplicate(L"");
+    if (!entry->secondary_label) entry->secondary_label = wide_string_duplicate(L"");
+    if (!entry->secondary_command) entry->secondary_command = wide_string_duplicate(L"");
+    if (!entry->secondary_arguments) entry->secondary_arguments = wide_string_duplicate(L"");
+    if (!entry->sound) entry->sound = wide_string_duplicate(L"");
+    if (!entry->success_sound) entry->success_sound = wide_string_duplicate(L"");
+    if (!entry->failure_sound) entry->failure_sound = wide_string_duplicate(L"");
     if (!(entry->category && entry->title && entry->description && entry->command && entry->arguments &&
           entry->working_directory && entry->script_file && entry->rss_url && entry->card_type &&
           entry->prompt_label && entry->prompt_default && entry->primary_label && entry->secondary_label &&

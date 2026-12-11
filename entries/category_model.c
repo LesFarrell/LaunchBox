@@ -1,16 +1,10 @@
 #include "category_model.h"
 #include "entry_category.h"
+#include "../text/wide_string.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-
-static wchar_t *duplicate_name(const wchar_t *name) {
-    size_t length = wcslen(name);
-    wchar_t *copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) memcpy(copy, name, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 int category_model_find(const CategoryVisual *categories, int count,
                         const wchar_t *name) {
@@ -48,7 +42,7 @@ bool category_model_clone(CategoryVisual **out_categories, int *out_count,
     if (!clone) return false;
     for (index = 0; index < count; ++index) {
         clone[index] = categories[index];
-        clone[index].name = duplicate_name(categories[index].name);
+        clone[index].name = wide_string_duplicate(categories[index].name);
         if (!clone[index].name) {
             category_model_cleanup(&clone, &cloned_count);
             return false;
@@ -109,7 +103,7 @@ bool category_model_sync(CategoryVisual **categories, int *count,
 
         if (category_model_find(updated, updated_count, name) >= 0) continue;
         old_index = category_model_find(*categories, *count, name);
-        category.name = duplicate_name(name);
+        category.name = wide_string_duplicate(name);
         if (!category.name) goto fail;
         if (old_index >= 0) {
             category.collapsed = (*categories)[old_index].collapsed;

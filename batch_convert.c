@@ -1,4 +1,5 @@
 #include "batch_convert.h"
+#include "text/wide_string.h"
 
 #include <windows.h>
 #include <shlwapi.h>
@@ -26,16 +27,6 @@
  * rather than guessing — see convert_batch_to_powershell()'s failure path.
  */
 
-static wchar_t *batch_wcsdup(const wchar_t *source) {
-    size_t length;
-    wchar_t *copy;
-    if (!source) return NULL;
-    length = wcslen(source);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (copy) wcscpy_s(copy, length + 1, source);
-    return copy;
-}
-
 typedef struct {
     wchar_t **lines;
     int count;
@@ -50,7 +41,7 @@ static bool ps_buf_push(PsLineBuf *buf, const wchar_t *line) {
         buf->lines = grown;
         buf->cap = new_cap;
     }
-    buf->lines[buf->count] = batch_wcsdup(line);
+    buf->lines[buf->count] = wide_string_duplicate(line);
     if (!buf->lines[buf->count]) return false;
     buf->count++;
     return true;

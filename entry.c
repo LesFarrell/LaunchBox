@@ -1,19 +1,9 @@
 #include "entry.h"
+#include "text/wide_string.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
-
-static wchar_t *duplicate_text(const wchar_t *text) {
-    size_t length;
-    wchar_t *copy;
-    if (!text) text = L"";
-    length = wcslen(text);
-    copy = (wchar_t *)calloc(length + 1, sizeof(wchar_t));
-    if (!copy) return NULL;
-    memcpy(copy, text, (length + 1) * sizeof(wchar_t));
-    return copy;
-}
 
 void free_entry(Entry *entry) {
     int i;
@@ -53,24 +43,24 @@ bool entry_clone(Entry *dst, const Entry *src) {
     int i;
     if (!dst || !src) return false;
     memset(dst, 0, sizeof(*dst));
-    dst->category = duplicate_text(src->category);
-    dst->title = duplicate_text(src->title);
-    dst->description = duplicate_text(src->description);
-    dst->command = duplicate_text(src->command);
-    dst->arguments = duplicate_text(src->arguments);
-    dst->working_directory = duplicate_text(src->working_directory);
-    dst->script_file = duplicate_text(src->script_file);
-    dst->rss_url = duplicate_text(src->rss_url);
-    dst->card_type = duplicate_text(src->card_type);
-    dst->prompt_label = duplicate_text(src->prompt_label);
-    dst->prompt_default = duplicate_text(src->prompt_default);
-    dst->primary_label = duplicate_text(src->primary_label);
-    dst->secondary_label = duplicate_text(src->secondary_label);
-    dst->secondary_command = duplicate_text(src->secondary_command);
-    dst->secondary_arguments = duplicate_text(src->secondary_arguments);
-    dst->sound = duplicate_text(src->sound);
-    dst->success_sound = duplicate_text(src->success_sound);
-    dst->failure_sound = duplicate_text(src->failure_sound);
+    dst->category = wide_string_duplicate_or_empty(src->category);
+    dst->title = wide_string_duplicate_or_empty(src->title);
+    dst->description = wide_string_duplicate_or_empty(src->description);
+    dst->command = wide_string_duplicate_or_empty(src->command);
+    dst->arguments = wide_string_duplicate_or_empty(src->arguments);
+    dst->working_directory = wide_string_duplicate_or_empty(src->working_directory);
+    dst->script_file = wide_string_duplicate_or_empty(src->script_file);
+    dst->rss_url = wide_string_duplicate_or_empty(src->rss_url);
+    dst->card_type = wide_string_duplicate_or_empty(src->card_type);
+    dst->prompt_label = wide_string_duplicate_or_empty(src->prompt_label);
+    dst->prompt_default = wide_string_duplicate_or_empty(src->prompt_default);
+    dst->primary_label = wide_string_duplicate_or_empty(src->primary_label);
+    dst->secondary_label = wide_string_duplicate_or_empty(src->secondary_label);
+    dst->secondary_command = wide_string_duplicate_or_empty(src->secondary_command);
+    dst->secondary_arguments = wide_string_duplicate_or_empty(src->secondary_arguments);
+    dst->sound = wide_string_duplicate_or_empty(src->sound);
+    dst->success_sound = wide_string_duplicate_or_empty(src->success_sound);
+    dst->failure_sound = wide_string_duplicate_or_empty(src->failure_sound);
     if (!dst->category || !dst->title || !dst->description || !dst->command ||
         !dst->arguments || !dst->working_directory || !dst->script_file ||
         !dst->rss_url || !dst->card_type || !dst->prompt_label ||
@@ -87,7 +77,7 @@ bool entry_clone(Entry *dst, const Entry *src) {
             return false;
         }
         for (i = 0; i < src->script_count; ++i) {
-            dst->script_lines[i] = duplicate_text(src->script_lines[i]);
+            dst->script_lines[i] = wide_string_duplicate_or_empty(src->script_lines[i]);
             if (!dst->script_lines[i]) {
                 dst->script_count = i;
                 free_entry(dst);
