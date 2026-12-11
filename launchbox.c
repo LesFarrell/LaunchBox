@@ -370,6 +370,7 @@ static bool sync_categories(AppState *app) {
     app->hover_category = -1;
     app->pressed_category = -1;
     app->category_dragging = false;
+    card_navigation_clear(&app->card_navigation);
     refresh_category_combo(app);
     return true;
 }
@@ -1256,7 +1257,10 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
             &app->web_status_runtime, entry->rss_url) : NULL;
         int entry_category_index = card->category_index;
         HICON icon = get_entry_icon(app, entry);
-        bool is_hover = (app->hover_card == i);
+        bool is_keyboard_selected =
+            card_navigation_current(&app->card_navigation, app->cards,
+                                    app->entries.count) == i;
+        bool is_hover = (app->hover_card == i || is_keyboard_selected);
         bool is_flash = (app->flash_card == i);
         bool is_being_dragged = (app->card_dragging && app->pressed_card == i);
         bool is_category_ghosted = (app->category_dragging && entry_category_index == app->pressed_category);
@@ -1274,6 +1278,16 @@ static void paint_app(AppState *app, HDC hdc, RECT client) {
                      (is_flash ? app->brush_accent :
                       (is_hover ? app->brush_bg_card_hov : app->brush_bg_card));
         FillRect(memdc, &card_rect, card_brush);
+
+        if (is_keyboard_selected && !is_being_dragged && !is_category_ghosted) {
+            HPEN focus_pen = CreatePen(PS_SOLID, 2, app->colors.hover_accent);
+            HBRUSH old_brush = (HBRUSH)SelectObject(memdc, GetStockObject(NULL_BRUSH));
+            HPEN old_pen = (HPEN)SelectObject(memdc, focus_pen);
+            Rectangle(memdc, card_rect.left, card_rect.top, card_rect.right, card_rect.bottom);
+            SelectObject(memdc, old_brush);
+            SelectObject(memdc, old_pen);
+            DeleteObject(focus_pen);
+        }
 
         if (is_being_dragged || is_category_ghosted) {
             HPEN drag_pen = CreatePen(PS_DASH, 1, is_category_ghosted ? app->colors.interface_border : app->colors.hover_accent);
@@ -2662,6 +2676,7 @@ static void search_update_match(AppState *app) {
 }
 
 static void search_begin(AppState *app) {
+    card_navigation_clear(&app->card_navigation);
     card_search_begin(&app->search);
     category_combo_show(&app->category_combo, false);
 }
@@ -2725,11 +2740,13 @@ static void cancel_pointer_interaction(HWND hwnd, AppState *app) {
 
 static void handle_mouse_move(HWND hwnd, AppState *app, LPARAM lParam) {
     TRACKMOUSEEVENT tme;
+    bool had_keyboard_selection = app->card_navigation.selected_index >= 0;
     memset(&tme, 0, sizeof(tme));
     tme.cbSize = sizeof(tme);
     tme.dwFlags = TME_LEAVE;
     tme.hwndTrack = hwnd;
     TrackMouseEvent(&tme);
+    card_navigation_clear(&app->card_navigation);
     app->last_mouse_x = GET_X_LPARAM(lParam);
     app->last_mouse_y = GET_Y_LPARAM(lParam);
     if (app->scroll_dragging) {
@@ -2773,6 +2790,7 @@ static void handle_mouse_move(HWND hwnd, AppState *app, LPARAM lParam) {
         }
     }
     set_hover_state(app, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+    if (had_keyboard_selection) InvalidateRect(hwnd, NULL, FALSE);
 }
 
 static void handle_right_button_down(HWND hwnd, AppState *app, LPARAM lParam) {
@@ -3007,6 +3025,7 @@ static LRESULT handle_timer(HWND hwnd, AppState *app, WPARAM wParam, LPARAM lPar
 }
 
 static LRESULT handle_key_down(HWND hwnd, AppState *app, WPARAM wParam, LPARAM lParam) {
+    int selected_card;
     if (app->search.active) {
         if (wParam == VK_ESCAPE) {
             search_end(app);
@@ -3031,16 +3050,32 @@ static LRESULT handle_key_down(HWND hwnd, AppState *app, WPARAM wParam, LPARAM l
         }
         return 0;
     }
+    if (wParam == VK_LEFT || wParam == VK_RIGHT ||
+        wParam == VK_UP || wParam == VK_DOWN) {
+        int horizontal_direction = wParam == VK_LEFT ? -1 : wParam == VK_RIGHT ? 1 : 0;
+        int vertical_direction = wParam == VK_UP ? -1 : wParam == VK_DOWN ? 1 : 0;
+        int moved_to = card_navigation_move(&app->card_navigation, app->cards,
+                                            app->entries.count,
+                                            horizontal_direction, vertical_direction);
+        app->hover_card = -1;
+        if (moved_to >= 0) scroll_card_into_view(app, moved_to);
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    selected_card = card_navigation_current(&app->card_navigation, app->cards,
+                                            app->entries.count);
     if (wParam == VK_ESCAPE) {
         DestroyWindow(hwnd);
         return 0;
     }
     if (wParam == VK_DELETE) {
-        delete_entry_at(app, app->hover_card);
+        delete_entry_at(app, selected_card >= 0 ? selected_card : app->hover_card);
         return 0;
     }
-    if ((wParam == VK_RETURN || wParam == VK_SPACE) && app->hover_card >= 0) {
-        launch_card_at(app, hwnd, app->hover_card, false);
+    if ((wParam == VK_RETURN || wParam == VK_SPACE) &&
+        (selected_card >= 0 || app->hover_card >= 0)) {
+        launch_card_at(app, hwnd,
+                       selected_card >= 0 ? selected_card : app->hover_card, false);
         return 0;
     }
     if (wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
@@ -3334,6 +3369,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE prev, PWSTR cmd_line, int show
     g_app.context_menu_card = -1;
     g_app.context_menu_category = -1;
     card_search_initialize(&g_app.search);
+    card_navigation_initialize(&g_app.card_navigation);
     g_app.card_drag_target_category = -1;
     g_app.card_drag_target_card = -1;
     palette_init(&g_app.colors);

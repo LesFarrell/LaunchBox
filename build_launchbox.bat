@@ -131,6 +131,13 @@ if /i "%~1"=="test" (
     del /q card_search_tests.exe card_search_tests.obj card_search.obj >nul 2>&1
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 
+    cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE ui\card_navigation_tests.c ui\card_navigation.c /Fe:card_navigation_tests.exe
+    if errorlevel 1 exit /b !errorlevel!
+    .\card_navigation_tests.exe
+    set "TEST_ERROR=!errorlevel!"
+    del /q card_navigation_tests.exe card_navigation_tests.obj card_navigation.obj >nul 2>&1
+    if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
+
     cl.exe /nologo /W4 /WX /MT /utf-8 /DUNICODE /D_UNICODE scripts\pending_script_edit_tests.c scripts\pending_script_edit.c script_io.c /Fe:pending_script_edit_tests.exe
     if errorlevel 1 exit /b !errorlevel!
     .\pending_script_edit_tests.exe
@@ -265,9 +272,9 @@ if /i "%~1"=="test" (
     if not "!TEST_ERROR!"=="0" exit /b !TEST_ERROR!
 )
 
-cl.exe /nologo /W4 /WX /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entries\entry_order.c entries\entry_category.c entries\entry_transaction.c entries\category_model.c entries\entry_import.c entries\input_template.c entries\entry_editor_values.c runtime\running_tracker.c runtime\elevated_script_pipe.c runtime\launch_preparation.c runtime\card_sound.c runtime\entry_launcher.c runtime\process_control.c runtime\single_instance.c scripts\pending_script_edit.c ui\icon_cache.c ui\text_rendering.c ui\monitor_graph.c ui\category_combo.c ui\footer_button.c ui\card_search.c ui\modal_message_loop.c ui\context_menu.c ui\text_prompt_dialog.c ui\message_dialog.c ui\entry_editor_dialog.c config\config_file_io.c config\default_config.c config\window_state.c batch_convert.c layout.c live_card_runtime.c web_status_runtime.c monitor_state.c process_runtime.c entry.c entry_kind.c process_match.c path_utils.c web_client.c palette.c script_io.c script_store.c json.c feed_parser.c launchbox_res.res /Fe:!LAUNCHBOX_OUTPUT! /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
+cl.exe /nologo /W4 /WX /O1 /GL /Gy /Gw /MT /utf-8 /DUNICODE /D_UNICODE launchbox.c entries\entry_order.c entries\entry_category.c entries\entry_transaction.c entries\category_model.c entries\entry_import.c entries\input_template.c entries\entry_editor_values.c runtime\running_tracker.c runtime\elevated_script_pipe.c runtime\launch_preparation.c runtime\card_sound.c runtime\entry_launcher.c runtime\process_control.c runtime\single_instance.c scripts\pending_script_edit.c ui\icon_cache.c ui\text_rendering.c ui\monitor_graph.c ui\category_combo.c ui\footer_button.c ui\card_search.c ui\card_navigation.c ui\modal_message_loop.c ui\context_menu.c ui\text_prompt_dialog.c ui\message_dialog.c ui\entry_editor_dialog.c config\config_file_io.c config\default_config.c config\window_state.c batch_convert.c layout.c live_card_runtime.c web_status_runtime.c monitor_state.c process_runtime.c entry.c entry_kind.c process_match.c path_utils.c web_client.c palette.c script_io.c script_store.c json.c feed_parser.c launchbox_res.res /Fe:!LAUNCHBOX_OUTPUT! /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS
 set "BUILD_ERROR=!errorlevel!"
-del /q launchbox.obj entry_order.obj entry_category.obj entry_transaction.obj category_model.obj entry_import.obj input_template.obj entry_editor_values.obj running_tracker.obj elevated_script_pipe.obj launch_preparation.obj card_sound.obj entry_launcher.obj process_control.obj single_instance.obj pending_script_edit.obj icon_cache.obj text_rendering.obj monitor_graph.obj category_combo.obj footer_button.obj card_search.obj modal_message_loop.obj context_menu.obj text_prompt_dialog.obj message_dialog.obj entry_editor_dialog.obj config_file_io.obj default_config.obj window_state.obj batch_convert.obj layout.obj live_card_runtime.obj web_status_runtime.obj monitor_state.obj process_runtime.obj entry.obj entry_kind.obj process_match.obj path_utils.obj web_client.obj palette.obj script_io.obj script_store.obj json.obj feed_parser.obj launchbox_res.res >nul 2>&1
+del /q launchbox.obj entry_order.obj entry_category.obj entry_transaction.obj category_model.obj entry_import.obj input_template.obj entry_editor_values.obj running_tracker.obj elevated_script_pipe.obj launch_preparation.obj card_sound.obj entry_launcher.obj process_control.obj single_instance.obj pending_script_edit.obj icon_cache.obj text_rendering.obj monitor_graph.obj category_combo.obj footer_button.obj card_search.obj card_navigation.obj modal_message_loop.obj context_menu.obj text_prompt_dialog.obj message_dialog.obj entry_editor_dialog.obj config_file_io.obj default_config.obj window_state.obj batch_convert.obj layout.obj live_card_runtime.obj web_status_runtime.obj monitor_state.obj process_runtime.obj entry.obj entry_kind.obj process_match.obj path_utils.obj web_client.obj palette.obj script_io.obj script_store.obj json.obj feed_parser.obj launchbox_res.res >nul 2>&1
 if not "!BUILD_ERROR!"=="0" exit /b !BUILD_ERROR!
 
 echo Built !LAUNCHBOX_OUTPUT!

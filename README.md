@@ -75,6 +75,7 @@ separately named executable without stopping it:
 - `ui/category_combo.c` owns the category selector's Win32 control, custom drawing, and subclass lifecycle.
 - `ui/footer_button.c` owns footer-button geometry, hit testing, and drawing.
 - `ui/card_search.c` owns card-search text editing, case-insensitive title matching, and active/match state.
+- `ui/card_navigation.c` owns spatial cursor-key selection across visible cards.
 - `config/config_file_io.c` owns bounded UTF-8 reads and atomic configuration-file replacement.
 - `config/window_state.c` owns the Unicode INI file and persisted window, sound, font, and category presentation settings.
 - `entry.c` owns `Entry`/`EntryList` allocation, cloning, appending, removal, and cleanup.
@@ -117,9 +118,10 @@ Keyboard controls:
 |---|---|
 | `Esc` | Close LaunchBox, or cancel an active search |
 | `/`, `Ctrl+F`, or typing | Start card search |
-| `Enter` or `Space` | Launch the highlighted search/hover card |
+| Cursor keys (`←`, `→`, `↑`, `↓`) | Move the keyboard highlight between visible cards |
+| `Enter` or `Space` | Launch the keyboard-selected, search-highlighted, or hovered card |
 | `Backspace` | Remove the last search character |
-| `Delete` | Delete the hovered card after confirmation |
+| `Delete` | Delete the keyboard-selected or hovered card after confirmation |
 
 ## Creating and editing cards
 

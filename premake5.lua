@@ -56,6 +56,7 @@ local application_sources = {
     "ui/category_combo.c",
     "ui/footer_button.c",
     "ui/card_search.c",
+    "ui/card_navigation.c",
     "ui/modal_message_loop.c",
     "ui/context_menu.c",
     "ui/text_prompt_dialog.c",
@@ -188,6 +189,10 @@ project "footer_button_tests"
 
 unit_test("card_search_tests", {
     "ui/card_search_tests.c", "ui/card_search.c"
+})
+
+unit_test("card_navigation_tests", {
+    "ui/card_navigation_tests.c", "ui/card_navigation.c"
 })
 
 unit_test("pending_script_edit_tests", {

@@ -14,6 +14,7 @@
 #include "runtime/single_instance.h"
 #include "ui/category_combo.h"
 #include "ui/card_search.h"
+#include "ui/card_navigation.h"
 #include "ui/footer_button.h"
 #include "ui/icon_cache.h"
 
@@ -68,6 +69,7 @@ typedef struct AppState {
     int context_menu_card;
     int context_menu_category;
     CardSearch search;
+    CardNavigation card_navigation;
     RunningTracker running_tracker;
     IconCache icon_cache;
     MonitorState monitor;
