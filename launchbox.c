@@ -480,6 +480,19 @@ static void scroll_card_into_view(AppState *app, int index) {
     }
 }
 
+static void reveal_card(AppState *app, int index) {
+    int category_index;
+
+    if (!app || index < 0 || index >= app->entries.count) return;
+    category_index = find_category_index(
+        app, entry_category_name(&app->entries.items[index]));
+    if (category_index >= 0 && app->categories[category_index].collapsed) {
+        app->categories[category_index].collapsed = false;
+        recalc_layout(app, app->form_w, app->form_h);
+    }
+    scroll_card_into_view(app, index);
+}
+
 static void recalc_layout(AppState *app, int client_w, int client_h) {
     int i;
     int available_h;
@@ -1960,6 +1973,7 @@ static void handle_dropped_files(AppState *app, HDROP hdrop) {
     UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, NULL, 0);
     UINT i;
     bool added_any = false;
+    int last_added_index = -1;
     EntryTransaction backup = {0};
     EntryImportContext import_context = {&app->entries, app->scripts_dir,
                                          show_error_box};
@@ -1978,13 +1992,17 @@ static void handle_dropped_files(AppState *app, HDROP hdrop) {
             continue;
         }
         added_any = true;
+        last_added_index = app->entries.count - 1;
     }
     DragFinish(hdrop);
     if (!added_any) {
         entry_transaction_cleanup(&backup);
         return;
     }
-    commit_entry_transaction(app, &backup);
+    if (commit_entry_transaction(app, &backup)) {
+        reveal_card(app, last_added_index);
+        InvalidateRect(app->hwnd, NULL, FALSE);
+    }
 }
 
 static void move_entry_to_category(AppState *app, int entry_index, const wchar_t *category_name) {
@@ -2662,17 +2680,8 @@ static void launch_card_at(AppState *app, HWND hwnd, int index, bool secondary_a
 }
 
 static void search_update_match(AppState *app) {
-    int category_index;
-
     if (card_search_update_match(&app->search, &app->entries) < 0) return;
-
-    category_index = find_category_index(
-        app, entry_category_name(&app->entries.items[app->search.match_index]));
-    if (category_index >= 0 && app->categories[category_index].collapsed) {
-        app->categories[category_index].collapsed = false;
-        recalc_layout(app, app->form_w, app->form_h);
-    }
-    scroll_card_into_view(app, app->search.match_index);
+    reveal_card(app, app->search.match_index);
 }
 
 static void search_begin(AppState *app) {

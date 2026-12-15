@@ -12,7 +12,7 @@ static int write_fixture(const wchar_t *path) {
         "\"promptLabel\":\"Port:\",\"promptDefault\":\"443\",\"primaryLabel\":\"Run\","
         "\"secondaryLabel\":\"Open\",\"secondaryCommand\":\"explorer.exe\",\"secondaryArguments\":\"C:\\\\\","
         "\"sound\":\"sounds\\\\click.wav\",\"successSound\":\"sounds\\\\ok.wav\",\"failureSound\":\"sounds\\\\error.wav\"},"
-        "{\"title\":\"Already && Escaped\",\"category\":\"Audio && Display\"}"
+        "{\"title\":\"Already && Escaped\",\"category\":\"Audio && Display\"}"        
         "]";
     FILE *file = NULL;
     if (_wfopen_s(&file, path, L"wb") != 0 || !file) return 0;
