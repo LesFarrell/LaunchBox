@@ -30,6 +30,24 @@ wchar_t *launch_preparation_build_powershell_arguments(
     return arguments;
 }
 
+/* Python scripts run through the py.exe launcher. With keep_open (and a
+ * visible window) the script is wrapped in "cmd.exe /k" so its console stays
+ * open after the program exits, mirroring PowerShell's -NoExit. */
+wchar_t *launch_preparation_build_python_command_line(
+    const Entry *entry, const wchar_t *script_path) {
+    static const wchar_t keep_open_prefix[] = L"cmd.exe /k ";
+    const wchar_t *prefix;
+    size_t needed;
+    wchar_t *command;
+    if (!entry || !script_path) return NULL;
+    prefix = (!entry->run_hidden && entry->keep_open) ? keep_open_prefix : L"";
+    needed = wcslen(prefix) + wcslen(L"py.exe \"\"") + wcslen(script_path) + 1;
+    command = (wchar_t *)calloc(needed, sizeof(wchar_t));
+    if (!command) return NULL;
+    swprintf(command, needed, L"%spy.exe \"%ls\"", prefix, script_path);
+    return command;
+}
+
 wchar_t *launch_preparation_join_script_lines(wchar_t *const *lines, int count) {
     size_t total = 1;
     size_t offset = 0;

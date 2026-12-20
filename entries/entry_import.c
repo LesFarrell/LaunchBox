@@ -169,6 +169,45 @@ static EntryImportResult build_batch(const EntryImportContext *context,
     return ENTRY_IMPORT_OK;
 }
 
+/* Python scripts live in the "python" subfolder of the scripts directory and
+ * are launched with py.exe; the entry stores the relative path
+ * "python\<name>.py" so the whole LaunchBox folder stays relocatable. */
+static EntryImportResult build_python(const EntryImportContext *context,
+                                      const wchar_t *path, Entry *entry) {
+    wchar_t title[MAX_PATH];
+    wchar_t directory[MAX_PATH];
+    wchar_t full_path[MAX_PATH];
+    wchar_t stored_name[MAX_PATH];
+    wchar_t *filename = NULL;
+    if (!title_from_path(path, title, ARRAY_COUNT(title))) return ENTRY_IMPORT_FAILED;
+    if (has_title(context->existing_entries, title, L"General")) {
+        return ENTRY_IMPORT_DUPLICATE;
+    }
+    if (!script_store_python_directory(context->scripts_directory,
+                                       directory, ARRAY_COUNT(directory)) ||
+        !script_store_ensure_directory(directory)) {
+        return ENTRY_IMPORT_FAILED;
+    }
+    filename = script_store_unique_python_filename(context->scripts_directory,
+                                                   title);
+    if (!filename) return ENTRY_IMPORT_FAILED;
+    if (swprintf_s(stored_name, ARRAY_COUNT(stored_name), L"python\\%ls",
+                   filename) < 0 ||
+        swprintf_s(full_path, ARRAY_COUNT(full_path), L"%ls\\%ls",
+                   directory, filename) < 0) {
+        free(filename);
+        return ENTRY_IMPORT_FAILED;
+    }
+    if (!CopyFileW(path, full_path, FALSE) ||
+        !initialize_entry(entry, title, L"", L"", stored_name)) {
+        DeleteFileW(full_path);
+        free(filename);
+        return ENTRY_IMPORT_FAILED;
+    }
+    free(filename);
+    return ENTRY_IMPORT_OK;
+}
+
 EntryImportResult entry_import_build(const EntryImportContext *context,
                                      const wchar_t *source_path,
                                      Entry *out_entry) {
@@ -187,6 +226,9 @@ EntryImportResult entry_import_build(const EntryImportContext *context,
     }
     if (_wcsicmp(extension, L".bat") == 0 || _wcsicmp(extension, L".cmd") == 0) {
         return build_batch(context, source_path, out_entry);
+    }
+    if (_wcsicmp(extension, L".py") == 0) {
+        return build_python(context, source_path, out_entry);
     }
     return ENTRY_IMPORT_UNSUPPORTED;
 }

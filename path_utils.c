@@ -10,9 +10,16 @@
 static void build_sibling_path(wchar_t *path, size_t count, const wchar_t *source_path,
                                const wchar_t *leaf_name) {
     wchar_t directory[MAX_PATH];
-    wcscpy_s(directory, ARRAY_COUNT(directory), source_path ? source_path : L"");
+    if (wcscpy_s(directory, ARRAY_COUNT(directory), source_path ? source_path : L"") != 0) {
+        path[0] = L'\0';
+        return;
+    }
     PathRemoveFileSpecW(directory);
-    swprintf_s(path, count, L"%ls\\%ls", directory, leaf_name);
+    if (directory[0] == L'\0') {
+        swprintf_s(path, count, L"%ls", leaf_name);
+    } else {
+        swprintf_s(path, count, L"%ls\\%ls", directory, leaf_name);
+    }
 }
 
 void build_default_config_path(wchar_t *path, size_t count, const wchar_t *exe_path) {

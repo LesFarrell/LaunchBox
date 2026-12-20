@@ -21,10 +21,14 @@ int main(void) {
     wchar_t scripts_directory[MAX_PATH];
     wchar_t powershell_source[MAX_PATH];
     wchar_t batch_source[MAX_PATH];
+    wchar_t python_source[MAX_PATH];
     wchar_t stored_powershell[MAX_PATH];
     wchar_t stored_batch[MAX_PATH];
+    wchar_t stored_python[MAX_PATH];
+    wchar_t python_directory[MAX_PATH];
     wchar_t *powershell_lines[2] = {L"Write-Host 'caf\x00E9'", L"Get-Date"};
     wchar_t *batch_lines[2] = {L"@echo off", L"echo Hello"};
+    wchar_t *python_lines[2] = {L"print('caf\x00E9')", L"# done"};
     wchar_t **loaded_lines = NULL;
     wchar_t *unique_name = NULL;
     int loaded_count = 0;
@@ -44,8 +48,11 @@ int main(void) {
                       L"%ls\\sample.ps1", root) >= 0);
     assert(swprintf_s(batch_source, ARRAY_COUNT(batch_source),
                       L"%ls\\convert.cmd", root) >= 0);
+    assert(swprintf_s(python_source, ARRAY_COUNT(python_source),
+                      L"%ls\\hello.py", root) >= 0);
     assert(write_script_file_lines(powershell_source, powershell_lines, 2));
     assert(write_script_file_lines(batch_source, batch_lines, 2));
+    assert(write_script_file_lines(python_source, python_lines, 2));
 
     assert(entry_import_build(&context, L"C:\\Tools\\Thing.exe", &entry) ==
            ENTRY_IMPORT_OK);
@@ -82,6 +89,18 @@ int main(void) {
     loaded_count = 0;
     free_entry(&entry);
 
+    assert(entry_import_build(&context, python_source, &entry) == ENTRY_IMPORT_OK);
+    assert(wcscmp(entry.title, L"hello") == 0);
+    assert(wcscmp(entry.script_file, L"python\\hello.py") == 0);
+    assert(script_store_resolve_path(scripts_directory, entry.script_file,
+                                     stored_python, ARRAY_COUNT(stored_python)));
+    assert(read_script_file_lines(stored_python, &loaded_lines, &loaded_count));
+    assert(loaded_count == 2 && wcscmp(loaded_lines[0], python_lines[0]) == 0);
+    free_script_lines(loaded_lines, loaded_count);
+    loaded_lines = NULL;
+    loaded_count = 0;
+    free_entry(&entry);
+
     assert(entry_import_build(&context, L"ignored.txt", &entry) ==
            ENTRY_IMPORT_UNSUPPORTED);
 
@@ -90,8 +109,13 @@ int main(void) {
     free_entries(&existing);
     assert(DeleteFileW(stored_powershell));
     assert(DeleteFileW(stored_batch));
+    assert(DeleteFileW(stored_python));
     assert(DeleteFileW(powershell_source));
     assert(DeleteFileW(batch_source));
+    assert(DeleteFileW(python_source));
+    assert(script_store_python_directory(scripts_directory, python_directory,
+                                         ARRAY_COUNT(python_directory)));
+    assert(RemoveDirectoryW(python_directory));
     assert(RemoveDirectoryW(scripts_directory));
     assert(RemoveDirectoryW(root));
     return 0;

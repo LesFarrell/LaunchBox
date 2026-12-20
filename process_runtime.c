@@ -175,6 +175,7 @@ void process_runtime_sample_all(ProcessRuntime *runtime, const EntryList *entrie
                 const Entry *entry = &entries->items[entry_index];
                 wchar_t normalized[MAX_PATH];
                 if (!entry_is_process(entry) && !entry_is_toggle_process(entry)) continue;
+                if (!entry->command || !entry->command[0]) continue;
                 normalize_process_target(entry->command, normalized, ARRAY_COUNT(normalized));
                 if (_wcsicmp(normalized, runtime->items[state_index].target) == 0) {
                     referenced = true;

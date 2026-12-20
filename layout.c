@@ -23,6 +23,7 @@ int layout_compute_columns(int count, int client_width, int margin, int gap,
     int maximum_fit;
     int preferred;
     if (count < 1) return 1;
+    if (minimum_card_width < 1 || preferred_card_width < 1 || gap < 0 || margin < 0) return 1;
     usable_width = client_width - margin * 2;
     if (usable_width <= minimum_card_width) return 1;
     maximum_fit = (usable_width + gap) / (minimum_card_width + gap);

@@ -30,6 +30,22 @@ int main(void) {
     assert(arguments && wcsncmp(arguments, L"-ExecutionPolicy", 16) == 0);
     free(arguments);
 
+    entry.run_hidden = false;
+    entry.keep_open = true;
+    command_line = launch_preparation_build_python_command_line(
+        &entry, L"C:\\Temp\\test.py");
+    assert(command_line);
+    assert(wcscmp(command_line,
+                  L"cmd.exe /k py.exe \"C:\\Temp\\test.py\"") == 0);
+    free(command_line);
+
+    entry.run_hidden = true;
+    command_line = launch_preparation_build_python_command_line(&entry, L"test.py");
+    assert(command_line && wcscmp(command_line, L"py.exe \"test.py\"") == 0);
+    free(command_line);
+    entry.run_hidden = false;
+    entry.keep_open = false;
+
     text = launch_preparation_join_script_lines(lines, 2);
     assert(text && wcscmp(text, L"Write-Host test\r\nGet-Date\r\n") == 0);
     free(text);

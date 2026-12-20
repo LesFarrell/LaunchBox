@@ -2329,12 +2329,24 @@ static void new_card_default(AppState *app) {
 
 static void delete_entry_at(AppState *app, int index) {
     wchar_t message[MAX_PATH + 64];
+    wchar_t script_path[MAX_PATH];
     EntryTransaction backup = {0};
+    bool has_script_file = false;
     if (!app || index < 0 || index >= app->entries.count) return;
 
     swprintf(message, ARRAY_COUNT(message), L"Remove \"%ls\" from LaunchBox?", app->entries.items[index].title);
     if (!show_confirm_dialog(app->hwnd, &app->colors, L"Remove Entry", message)) {
         return;
+    }
+
+    /* Imported cards own a script file in the scripts folder; remove it with
+     * the card so no orphans accumulate. Inline scripts live in the config
+     * and need no file cleanup. */
+    if (app->entries.items[index].script_file &&
+        app->entries.items[index].script_file[0] &&
+        script_store_resolve_path(app->scripts_dir, app->entries.items[index].script_file,
+                                  script_path, ARRAY_COUNT(script_path))) {
+        has_script_file = true;
     }
 
     if (!begin_entry_transaction(app, &backup)) return;
@@ -2343,7 +2355,9 @@ static void delete_entry_at(AppState *app, int index) {
     app->pressed_card = -1;
     app->flash_card = -1;
 
-    commit_entry_transaction(app, &backup);
+    if (commit_entry_transaction(app, &backup) && has_script_file) {
+        DeleteFileW(script_path);
+    }
 }
 
 static void duplicate_entry_at(AppState *app, int index) {

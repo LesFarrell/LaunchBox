@@ -113,6 +113,8 @@ bool entry_list_clone(EntryList *dst, const EntryList *src) {
     return true;
 }
 
+/* Takes ownership of entry's fields: on success the source is zeroed and
+ * must not be freed or used again by the caller. */
 Entry *entry_list_append(EntryList *list, Entry *entry) {
     Entry *appended;
     if (!list || !entry) return NULL;

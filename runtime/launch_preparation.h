@@ -8,6 +8,8 @@
 
 wchar_t *launch_preparation_build_powershell_arguments(
     const Entry *entry, const wchar_t *script_path);
+wchar_t *launch_preparation_build_python_command_line(
+    const Entry *entry, const wchar_t *script_path);
 wchar_t *launch_preparation_join_script_lines(wchar_t *const *lines, int count);
 wchar_t *launch_preparation_load_script_text(
     const Entry *entry, const wchar_t *scripts_directory);

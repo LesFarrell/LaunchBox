@@ -62,6 +62,13 @@ static BOOL entry_launcher_shell_execute(EntryLaunchJob *job,
     return TRUE;
 }
 
+static bool entry_script_is_python(const Entry *entry) {
+    const wchar_t *dot;
+    if (!entry || !entry->script_file || !entry->script_file[0]) return false;
+    dot = wcsrchr(entry->script_file, L'.');
+    return dot != NULL && _wcsicmp(dot, L".py") == 0;
+}
+
 static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
     EntryLaunchJob *job = (EntryLaunchJob *)parameter;
     Entry *entry = &job->entry;
@@ -81,6 +88,7 @@ static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
     bool script_is_temporary = false;
     bool has_script = entry->script_count > 0 ||
                       (entry->script_file && entry->script_file[0]);
+    bool python_script = has_script && entry_script_is_python(entry);
     wchar_t working_directory_buffer[MAX_PATH];
     const wchar_t *working_directory =
         launch_preparation_resolve_working_directory(
@@ -93,7 +101,7 @@ static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
     startup_info.cb = sizeof(startup_info);
     entry_launch_job_notify(job, ENTRY_LAUNCH_STARTED);
 
-    if (has_script) {
+    if (has_script && !python_script) {
         if (entry->elevated) {
             script_text = launch_preparation_load_script_text(
                 entry, job->scripts_directory);
@@ -123,7 +131,27 @@ static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
         if (!powershell_arguments) goto cleanup;
     }
 
-    if (entry->elevated) {
+    if (entry->elevated && python_script) {
+        /* Elevation goes through ShellExecute's runas verb. The py.exe
+         * invocation is passed straight through; no script pipe is needed
+         * because the .py file already lives in the scripts folder. */
+        wchar_t full_path[MAX_PATH];
+        wchar_t parameters[MAX_PATH + 32];
+        if (!script_store_resolve_path(job->scripts_directory, entry->script_file,
+                                       full_path, ARRAYSIZE(full_path))) goto cleanup;
+        if (!entry->run_hidden && entry->keep_open) {
+            swprintf(parameters, ARRAYSIZE(parameters), L"/k py.exe \"%ls\"",
+                     full_path);
+            succeeded = entry_launcher_shell_execute(
+                job, L"cmd.exe", parameters, working_directory,
+                &process_info, &launch_cancelled);
+        } else {
+            swprintf(parameters, ARRAYSIZE(parameters), L"\"%ls\"", full_path);
+            succeeded = entry_launcher_shell_execute(
+                job, L"py.exe", parameters, working_directory,
+                &process_info, &launch_cancelled);
+        }
+    } else if (entry->elevated) {
         const wchar_t *file = has_script
             ? L"powershell.exe" : (entry->command ? entry->command : L"");
         const wchar_t *parameters = has_script
@@ -138,6 +166,18 @@ static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
                                        script_text)) {
             succeeded = FALSE;
         }
+    } else if (has_script && python_script) {
+        wchar_t full_path[MAX_PATH];
+        wchar_t *python_command;
+        if (!script_store_resolve_path(job->scripts_directory, entry->script_file,
+                                       full_path, ARRAYSIZE(full_path))) goto cleanup;
+        python_command = launch_preparation_build_python_command_line(
+            entry, full_path);
+        if (!python_command) goto cleanup;
+        succeeded = CreateProcessW(
+            NULL, python_command, NULL, NULL, FALSE, creation_flags,
+            NULL, working_directory, &startup_info, &process_info);
+        free(python_command);
     } else if (has_script) {
         size_t needed = wcslen(L"powershell.exe ") +
                         wcslen(powershell_arguments) + 4;
