@@ -30,7 +30,6 @@ int main(void) {
     wchar_t *batch_lines[2] = {L"@echo off", L"echo Hello"};
     wchar_t *python_lines[2] = {L"print('caf\x00E9')", L"# done"};
     wchar_t **loaded_lines = NULL;
-    wchar_t *unique_name = NULL;
     int loaded_count = 0;
     EntryList existing = {0};
     Entry entry = {0};
@@ -71,12 +70,13 @@ int main(void) {
     free_script_lines(loaded_lines, loaded_count);
     loaded_lines = NULL;
     loaded_count = 0;
-    free_entry(&entry);
-
-    unique_name = script_store_unique_filename(scripts_directory, L"sample");
-    assert(unique_name && wcscmp(unique_name, L"sample (2).ps1") == 0);
-    free(unique_name);
-    unique_name = NULL;
+    assert(entry_list_append(&existing, &entry));
+    powershell_lines[0] = L"Write-Host 'updated'";
+    assert(write_script_file_lines(powershell_source, powershell_lines, 2));
+    assert(entry_import_build(&context, powershell_source, &entry) == ENTRY_IMPORT_UPDATED);
+    assert(read_script_file_lines(stored_powershell, &loaded_lines, &loaded_count));
+    assert(wcscmp(loaded_lines[0], powershell_lines[0]) == 0);
+    free_script_lines(loaded_lines, loaded_count);
 
     assert(entry_import_build(&context, batch_source, &entry) == ENTRY_IMPORT_OK);
     assert(wcscmp(entry.description, L"Converted from batch file") == 0);
@@ -87,7 +87,23 @@ int main(void) {
     free_script_lines(loaded_lines, loaded_count);
     loaded_lines = NULL;
     loaded_count = 0;
-    free_entry(&entry);
+    assert(entry_list_append(&existing, &entry));
+    batch_lines[1] = L"echo Updated";
+    assert(write_script_file_lines(batch_source, batch_lines, 2));
+    assert(entry_import_build(&context, batch_source, &entry) == ENTRY_IMPORT_UPDATED);
+    assert(read_script_file_lines(stored_batch, &loaded_lines, &loaded_count));
+    assert(loaded_count == 1 && wcscmp(loaded_lines[0], L"Write-Host \"Updated\"") == 0);
+    free_script_lines(loaded_lines, loaded_count);
+
+    assert(DeleteFileW(batch_source));
+    assert(swprintf_s(batch_source, ARRAY_COUNT(batch_source),
+                      L"%ls\\convert.bat", root) >= 0);
+    batch_lines[1] = L"echo Batch";
+    assert(write_script_file_lines(batch_source, batch_lines, 2));
+    assert(entry_import_build(&context, batch_source, &entry) == ENTRY_IMPORT_UPDATED);
+    assert(read_script_file_lines(stored_batch, &loaded_lines, &loaded_count));
+    assert(loaded_count == 1 && wcscmp(loaded_lines[0], L"Write-Host \"Batch\"") == 0);
+    free_script_lines(loaded_lines, loaded_count);
 
     assert(entry_import_build(&context, python_source, &entry) == ENTRY_IMPORT_OK);
     assert(wcscmp(entry.title, L"hello") == 0);
@@ -99,7 +115,13 @@ int main(void) {
     free_script_lines(loaded_lines, loaded_count);
     loaded_lines = NULL;
     loaded_count = 0;
-    free_entry(&entry);
+    assert(entry_list_append(&existing, &entry));
+    python_lines[0] = L"print('updated')";
+    assert(write_script_file_lines(python_source, python_lines, 2));
+    assert(entry_import_build(&context, python_source, &entry) == ENTRY_IMPORT_UPDATED);
+    assert(read_script_file_lines(stored_python, &loaded_lines, &loaded_count));
+    assert(loaded_count == 2 && wcscmp(loaded_lines[0], python_lines[0]) == 0);
+    free_script_lines(loaded_lines, loaded_count);
 
     assert(entry_import_build(&context, L"ignored.txt", &entry) ==
            ENTRY_IMPORT_UNSUPPORTED);

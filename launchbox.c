@@ -1964,11 +1964,7 @@ static HICON get_entry_icon(AppState *app, const Entry *entry) {
    scripts) relocatable: copy or move it anywhere (a different drive, a
    different machine) and scripts_dir is recomputed from config_path at
    startup, so references to it keep resolving correctly. */
-/* Picks "<base_name>.ps1", or "<base_name> (2).ps1", " (3)", etc. if that
-   name is already taken in the scripts folder — two different dropped files
-   can share a filename, so collisions are resolved Explorer-style rather
-   than one silently overwriting the other. Returns just the filename (see
-   script store, not a full path. */
+/* Replacing a stored script keeps its existing card. */
 static void handle_dropped_files(AppState *app, HDROP hdrop) {
     UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, NULL, 0);
     UINT i;

@@ -40,15 +40,23 @@ static bool has_command(const EntryList *entries, const wchar_t *command) {
     return false;
 }
 
-static bool has_title(const EntryList *entries, const wchar_t *title,
-                      const wchar_t *category) {
-    int index;
-    if (!entries) return false;
-    for (index = 0; index < entries->count; ++index) {
-        const Entry *entry = &entries->items[index];
-        if (entry->title && _wcsicmp(entry->title, title) == 0 &&
-            _wcsicmp(entry_category_name(entry), category) == 0) return true;
+static bool has_script(const EntryList *entries, const wchar_t *name) {
+    int i;
+    for (i = 0; entries && i < entries->count; ++i) {
+        const wchar_t *file = entries->items[i].script_file;
+        if (file && !_wcsicmp(file, name)) return true;
     }
+    return false;
+}
+
+static bool replace_script(const wchar_t *directory, const wchar_t *target,
+                           const wchar_t *source, wchar_t **lines, int count) {
+    wchar_t temp[MAX_PATH];
+    if (!GetTempFileNameW(directory, L"lbx", 0, temp)) return false;
+    if ((source ? CopyFileW(source, temp, FALSE) :
+                  write_script_file_lines(temp, lines, count)) &&
+        MoveFileExW(temp, target, MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW(temp);
     return false;
 }
 
@@ -89,13 +97,10 @@ static EntryImportResult prepare_script_target(const EntryImportContext *context
                                                wchar_t *out_path,
                                                size_t out_path_count) {
     wchar_t *filename;
-    if (has_title(context->existing_entries, title, L"General")) {
-        return ENTRY_IMPORT_DUPLICATE;
-    }
     if (!script_store_ensure_directory(context->scripts_directory)) {
         return ENTRY_IMPORT_FAILED;
     }
-    filename = script_store_unique_filename(context->scripts_directory, title);
+    filename = script_store_filename(context->scripts_directory, title);
     if (!filename || !script_store_resolve_path(context->scripts_directory, filename,
                                                 out_path, out_path_count)) {
         free(filename);
@@ -115,9 +120,16 @@ static EntryImportResult build_powershell(const EntryImportContext *context,
     result = prepare_script_target(context, title, &filename, full_path,
                                    ARRAY_COUNT(full_path));
     if (result != ENTRY_IMPORT_OK) return result;
-    if (!CopyFileW(path, full_path, FALSE) ||
-        !initialize_entry(entry, title, L"", L"", filename)) {
-        DeleteFileW(full_path);
+    if (!replace_script(context->scripts_directory, full_path,
+                        path, NULL, 0)) {
+        free(filename);
+        return ENTRY_IMPORT_FAILED;
+    }
+    if (has_script(context->existing_entries, filename)) {
+        free(filename);
+        return ENTRY_IMPORT_UPDATED;
+    }
+    if (!initialize_entry(entry, title, L"", L"", filename)) {
         free(filename);
         return ENTRY_IMPORT_FAILED;
     }
@@ -137,9 +149,6 @@ static EntryImportResult build_batch(const EntryImportContext *context,
     EntryImportResult result;
 
     if (!title_from_path(path, title, ARRAY_COUNT(title))) return ENTRY_IMPORT_FAILED;
-    if (has_title(context->existing_entries, title, L"General")) {
-        return ENTRY_IMPORT_DUPLICATE;
-    }
     if (!read_script_file_lines(path, &source_lines, &source_count)) {
         return ENTRY_IMPORT_FAILED;
     }
@@ -157,15 +166,22 @@ static EntryImportResult build_batch(const EntryImportContext *context,
         free_script_lines(powershell_lines, powershell_count);
         return result;
     }
-    if (!write_script_file_lines(full_path, powershell_lines, powershell_count) ||
-        !initialize_entry(entry, title, L"Converted from batch file", L"", filename)) {
-        DeleteFileW(full_path);
+    if (!replace_script(context->scripts_directory, full_path,
+                        NULL, powershell_lines, powershell_count)) {
         free(filename);
         free_script_lines(powershell_lines, powershell_count);
         return ENTRY_IMPORT_FAILED;
     }
-    free(filename);
     free_script_lines(powershell_lines, powershell_count);
+    if (has_script(context->existing_entries, filename)) {
+        free(filename);
+        return ENTRY_IMPORT_UPDATED;
+    }
+    if (!initialize_entry(entry, title, L"Converted from batch file", L"", filename)) {
+        free(filename);
+        return ENTRY_IMPORT_FAILED;
+    }
+    free(filename);
     return ENTRY_IMPORT_OK;
 }
 
@@ -180,15 +196,12 @@ static EntryImportResult build_python(const EntryImportContext *context,
     wchar_t stored_name[MAX_PATH];
     wchar_t *filename = NULL;
     if (!title_from_path(path, title, ARRAY_COUNT(title))) return ENTRY_IMPORT_FAILED;
-    if (has_title(context->existing_entries, title, L"General")) {
-        return ENTRY_IMPORT_DUPLICATE;
-    }
     if (!script_store_python_directory(context->scripts_directory,
                                        directory, ARRAY_COUNT(directory)) ||
         !script_store_ensure_directory(directory)) {
         return ENTRY_IMPORT_FAILED;
     }
-    filename = script_store_unique_python_filename(context->scripts_directory,
+    filename = script_store_python_filename(context->scripts_directory,
                                                    title);
     if (!filename) return ENTRY_IMPORT_FAILED;
     if (swprintf_s(stored_name, ARRAY_COUNT(stored_name), L"python\\%ls",
@@ -198,9 +211,16 @@ static EntryImportResult build_python(const EntryImportContext *context,
         free(filename);
         return ENTRY_IMPORT_FAILED;
     }
-    if (!CopyFileW(path, full_path, FALSE) ||
-        !initialize_entry(entry, title, L"", L"", stored_name)) {
-        DeleteFileW(full_path);
+    if (!replace_script(context->scripts_directory, full_path,
+                        path, NULL, 0)) {
+        free(filename);
+        return ENTRY_IMPORT_FAILED;
+    }
+    if (has_script(context->existing_entries, stored_name)) {
+        free(filename);
+        return ENTRY_IMPORT_UPDATED;
+    }
+    if (!initialize_entry(entry, title, L"", L"", stored_name)) {
         free(filename);
         return ENTRY_IMPORT_FAILED;
     }
