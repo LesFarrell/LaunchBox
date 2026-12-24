@@ -62,11 +62,28 @@ static BOOL entry_launcher_shell_execute(EntryLaunchJob *job,
     return TRUE;
 }
 
-static bool entry_script_is_python(const Entry *entry) {
+/* Extension of the script's file name only — dots earlier in the relative
+ * path (e.g. "tools\v1.0\run") must not be mistaken for the extension. */
+static const wchar_t *entry_script_extension(const Entry *entry) {
+    const wchar_t *separator;
     const wchar_t *dot;
-    if (!entry || !entry->script_file || !entry->script_file[0]) return false;
-    dot = wcsrchr(entry->script_file, L'.');
-    return dot != NULL && _wcsicmp(dot, L".py") == 0;
+    if (!entry || !entry->script_file || !entry->script_file[0]) return NULL;
+    separator = wcsrchr(entry->script_file, L'\\');
+    dot = wcsrchr(separator ? separator + 1 : entry->script_file, L'.');
+    return dot;
+}
+
+static bool entry_script_is_python(const Entry *entry) {
+    const wchar_t *ext = entry_script_extension(entry);
+    return ext != NULL &&
+        (_wcsicmp(ext, L".py") == 0 || _wcsicmp(ext, L".pyw") == 0);
+}
+
+/* .pyw scripts run windowless through pythonw.exe, the way Windows opens
+ * them on double-click. */
+static bool entry_script_is_pythonw(const Entry *entry) {
+    const wchar_t *ext = entry_script_extension(entry);
+    return ext != NULL && _wcsicmp(ext, L".pyw") == 0;
 }
 
 static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
@@ -132,14 +149,16 @@ static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
     }
 
     if (entry->elevated && python_script) {
-        /* Elevation goes through ShellExecute's runas verb. The py.exe
+        /* Elevation goes through ShellExecute's runas verb. The python
          * invocation is passed straight through; no script pipe is needed
-         * because the .py file already lives in the scripts folder. */
+         * because the script file already lives in the scripts folder. */
         wchar_t full_path[MAX_PATH];
         wchar_t parameters[MAX_PATH + 32];
+        bool windowless = entry_script_is_pythonw(entry);
+        const wchar_t *interpreter = windowless ? L"pythonw.exe" : L"py.exe";
         if (!script_store_resolve_path(job->scripts_directory, entry->script_file,
                                        full_path, ARRAYSIZE(full_path))) goto cleanup;
-        if (!entry->run_hidden && entry->keep_open) {
+        if (!windowless && !entry->run_hidden && entry->keep_open) {
             swprintf(parameters, ARRAYSIZE(parameters), L"/k py.exe \"%ls\"",
                      full_path);
             succeeded = entry_launcher_shell_execute(
@@ -148,7 +167,7 @@ static DWORD WINAPI entry_launcher_thread_proc(LPVOID parameter) {
         } else {
             swprintf(parameters, ARRAYSIZE(parameters), L"\"%ls\"", full_path);
             succeeded = entry_launcher_shell_execute(
-                job, L"py.exe", parameters, working_directory,
+                job, interpreter, parameters, working_directory,
                 &process_info, &launch_cancelled);
         }
     } else if (entry->elevated) {

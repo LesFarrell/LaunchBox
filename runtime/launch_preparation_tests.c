@@ -43,7 +43,15 @@ int main(void) {
     command_line = launch_preparation_build_python_command_line(&entry, L"test.py");
     assert(command_line && wcscmp(command_line, L"py.exe \"test.py\"") == 0);
     free(command_line);
+
+    /* .pyw scripts run windowless: pythonw.exe, never wrapped in cmd.exe. */
     entry.run_hidden = false;
+    entry.keep_open = true;
+    command_line = launch_preparation_build_python_command_line(
+        &entry, L"C:\\Temp\\gui_app.pyw");
+    assert(command_line && wcscmp(command_line,
+                                  L"pythonw.exe \"C:\\Temp\\gui_app.pyw\"") == 0);
+    free(command_line);
     entry.keep_open = false;
 
     text = launch_preparation_join_script_lines(lines, 2);

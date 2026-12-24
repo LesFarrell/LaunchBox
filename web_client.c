@@ -8,11 +8,6 @@
 
 #pragma comment(lib, "winhttp.lib")
 
-/* Not declared in some SDK headers; value per Microsoft documentation. */
-#ifndef WINHTTP_FLAG_REDIRECT_AUTH
-#define WINHTTP_FLAG_REDIRECT_AUTH 0x00001000
-#endif
-
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 static bool crack_http_url(const wchar_t *url, URL_COMPONENTSW *parts,
@@ -59,8 +54,7 @@ wchar_t *web_download_feed_document(const wchar_t *url, wchar_t *error,
     if (!connection) goto failed;
     request = WinHttpOpenRequest(connection, L"GET", object_name, NULL, WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                 (parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) |
-                                 WINHTTP_FLAG_REDIRECT_AUTH);
+                                 (parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
     if (!request ||
         !WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -123,8 +117,7 @@ bool web_probe_website(const wchar_t *url, DWORD *status_code,
     if (!connection) goto cleanup;
     request = WinHttpOpenRequest(connection, L"GET", object_name, NULL, WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                 (parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) |
-                                 WINHTTP_FLAG_REDIRECT_AUTH);
+                                 (parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
     if (!request ||
         !WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||

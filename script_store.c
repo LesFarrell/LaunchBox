@@ -45,10 +45,9 @@ bool script_store_resolve_path(const wchar_t *scripts_directory,
     return written >= 0 && (size_t)written < out_count;
 }
 
-wchar_t *script_store_filename(const wchar_t *scripts_directory,
-                                      const wchar_t *base_name) {
+wchar_t *script_store_filename(const wchar_t *base_name) {
     wchar_t name[MAX_PATH];
-    if (!scripts_directory || !scripts_directory[0] || !is_safe_leaf_name(base_name) ||
+    if (!base_name || !is_safe_leaf_name(base_name) ||
         swprintf_s(name, ARRAY_COUNT(name), L"%ls.ps1", base_name) < 0) return NULL;
     return wide_string_duplicate(name);
 }
@@ -63,10 +62,12 @@ bool script_store_python_directory(const wchar_t *scripts_directory,
     return written >= 0 && (size_t)written < out_count;
 }
 
-wchar_t *script_store_python_filename(const wchar_t *scripts_directory,
-                                             const wchar_t *base_name) {
+wchar_t *script_store_python_filename(const wchar_t *base_name,
+                                      const wchar_t *extension) {
     wchar_t name[MAX_PATH];
-    if (!scripts_directory || !scripts_directory[0] || !is_safe_leaf_name(base_name) ||
-        swprintf_s(name, ARRAY_COUNT(name), L"%ls.py", base_name) < 0) return NULL;
+    if (!base_name || !is_safe_leaf_name(base_name) ||
+        !extension || !extension[0] ||
+        swprintf_s(name, ARRAY_COUNT(name), L"%ls%ls", base_name, extension) < 0)
+        return NULL;
     return wide_string_duplicate(name);
 }

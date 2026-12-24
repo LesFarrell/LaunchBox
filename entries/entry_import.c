@@ -100,7 +100,7 @@ static EntryImportResult prepare_script_target(const EntryImportContext *context
     if (!script_store_ensure_directory(context->scripts_directory)) {
         return ENTRY_IMPORT_FAILED;
     }
-    filename = script_store_filename(context->scripts_directory, title);
+    filename = script_store_filename(title);
     if (!filename || !script_store_resolve_path(context->scripts_directory, filename,
                                                 out_path, out_path_count)) {
         free(filename);
@@ -130,6 +130,7 @@ static EntryImportResult build_powershell(const EntryImportContext *context,
         return ENTRY_IMPORT_UPDATED;
     }
     if (!initialize_entry(entry, title, L"", L"", filename)) {
+        DeleteFileW(full_path);
         free(filename);
         return ENTRY_IMPORT_FAILED;
     }
@@ -178,6 +179,7 @@ static EntryImportResult build_batch(const EntryImportContext *context,
         return ENTRY_IMPORT_UPDATED;
     }
     if (!initialize_entry(entry, title, L"Converted from batch file", L"", filename)) {
+        DeleteFileW(full_path);
         free(filename);
         return ENTRY_IMPORT_FAILED;
     }
@@ -186,10 +188,12 @@ static EntryImportResult build_batch(const EntryImportContext *context,
 }
 
 /* Python scripts live in the "python" subfolder of the scripts directory and
- * are launched with py.exe; the entry stores the relative path
- * "python\<name>.py" so the whole LaunchBox folder stays relocatable. */
+ * are launched with py.exe (.pyw with the windowless pythonw.exe); the entry
+ * stores the relative path "python\<name>.py[w]" so the whole LaunchBox folder
+ * stays relocatable. */
 static EntryImportResult build_python(const EntryImportContext *context,
-                                      const wchar_t *path, Entry *entry) {
+                                      const wchar_t *path,
+                                      const wchar_t *extension, Entry *entry) {
     wchar_t title[MAX_PATH];
     wchar_t directory[MAX_PATH];
     wchar_t full_path[MAX_PATH];
@@ -201,8 +205,7 @@ static EntryImportResult build_python(const EntryImportContext *context,
         !script_store_ensure_directory(directory)) {
         return ENTRY_IMPORT_FAILED;
     }
-    filename = script_store_python_filename(context->scripts_directory,
-                                                   title);
+    filename = script_store_python_filename(title, extension);
     if (!filename) return ENTRY_IMPORT_FAILED;
     if (swprintf_s(stored_name, ARRAY_COUNT(stored_name), L"python\\%ls",
                    filename) < 0 ||
@@ -221,6 +224,7 @@ static EntryImportResult build_python(const EntryImportContext *context,
         return ENTRY_IMPORT_UPDATED;
     }
     if (!initialize_entry(entry, title, L"", L"", stored_name)) {
+        DeleteFileW(full_path);
         free(filename);
         return ENTRY_IMPORT_FAILED;
     }
@@ -247,8 +251,8 @@ EntryImportResult entry_import_build(const EntryImportContext *context,
     if (_wcsicmp(extension, L".bat") == 0 || _wcsicmp(extension, L".cmd") == 0) {
         return build_batch(context, source_path, out_entry);
     }
-    if (_wcsicmp(extension, L".py") == 0) {
-        return build_python(context, source_path, out_entry);
+    if (_wcsicmp(extension, L".py") == 0 || _wcsicmp(extension, L".pyw") == 0) {
+        return build_python(context, source_path, extension, out_entry);
     }
     return ENTRY_IMPORT_UNSUPPORTED;
 }

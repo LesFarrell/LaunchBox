@@ -30,21 +30,33 @@ wchar_t *launch_preparation_build_powershell_arguments(
     return arguments;
 }
 
-/* Python scripts run through the py.exe launcher. With keep_open (and a
- * visible window) the script is wrapped in "cmd.exe /k" so its console stays
- * open after the program exits, mirroring PowerShell's -NoExit. */
+/* Python scripts run through the py.exe launcher; .pyw scripts use the
+ * windowless pythonw.exe instead (matching how Windows opens .pyw files).
+ * With keep_open (and a visible window) the script is wrapped in
+ * "cmd.exe /k" so its console stays open after the program exits, mirroring
+ * PowerShell's -NoExit — only meaningful for console py.exe runs. */
 wchar_t *launch_preparation_build_python_command_line(
     const Entry *entry, const wchar_t *script_path) {
     static const wchar_t keep_open_prefix[] = L"cmd.exe /k ";
+    const wchar_t *dot;
+    const wchar_t *interpreter;
     const wchar_t *prefix;
+    bool windowless;
     size_t needed;
     wchar_t *command;
     if (!entry || !script_path) return NULL;
-    prefix = (!entry->run_hidden && entry->keep_open) ? keep_open_prefix : L"";
-    needed = wcslen(prefix) + wcslen(L"py.exe \"\"") + wcslen(script_path) + 1;
+    {
+        const wchar_t *separator = wcsrchr(script_path, L'\\');
+        dot = wcsrchr(separator ? separator + 1 : script_path, L'.');
+    }
+    windowless = dot != NULL && _wcsicmp(dot, L".pyw") == 0;
+    interpreter = windowless ? L"pythonw.exe" : L"py.exe";
+    prefix = (!entry->run_hidden && entry->keep_open && !windowless)
+        ? keep_open_prefix : L"";
+    needed = wcslen(prefix) + wcslen(interpreter) + 4 + wcslen(script_path);
     command = (wchar_t *)calloc(needed, sizeof(wchar_t));
     if (!command) return NULL;
-    swprintf(command, needed, L"%spy.exe \"%ls\"", prefix, script_path);
+    swprintf(command, needed, L"%ls%ls \"%ls\"", prefix, interpreter, script_path);
     return command;
 }
 

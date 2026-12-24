@@ -2341,6 +2341,22 @@ static void new_card_default(AppState *app) {
     new_card_with_category(app, L"General");
 }
 
+/* True when another card points at the same script file; deleting one of
+ * them must not remove the file the other still needs. */
+static bool entry_script_referenced_elsewhere(const EntryList *entries, int index) {
+    const wchar_t *file;
+    int i;
+    if (!entries || index < 0 || index >= entries->count) return false;
+    file = entries->items[index].script_file;
+    if (!file || !file[0]) return false;
+    for (i = 0; i < entries->count; ++i) {
+        if (i == index) continue;
+        if (entries->items[i].script_file &&
+            _wcsicmp(entries->items[i].script_file, file) == 0) return true;
+    }
+    return false;
+}
+
 static void delete_entry_at(AppState *app, int index) {
     wchar_t message[MAX_PATH + 64];
     wchar_t script_path[MAX_PATH];
@@ -2354,10 +2370,11 @@ static void delete_entry_at(AppState *app, int index) {
     }
 
     /* Imported cards own a script file in the scripts folder; remove it with
-     * the card so no orphans accumulate. Inline scripts live in the config
-     * and need no file cleanup. */
+     * the card so no orphans accumulate — unless another card still uses the
+     * same file. Inline scripts live in the config and need no file cleanup. */
     if (app->entries.items[index].script_file &&
         app->entries.items[index].script_file[0] &&
+        !entry_script_referenced_elsewhere(&app->entries, index) &&
         script_store_resolve_path(app->scripts_dir, app->entries.items[index].script_file,
                                   script_path, ARRAY_COUNT(script_path))) {
         has_script_file = true;
@@ -2369,8 +2386,10 @@ static void delete_entry_at(AppState *app, int index) {
     app->pressed_card = -1;
     app->flash_card = -1;
 
-    if (commit_entry_transaction(app, &backup) && has_script_file) {
-        DeleteFileW(script_path);
+    if (commit_entry_transaction(app, &backup) && has_script_file &&
+        !DeleteFileW(script_path)) {
+        show_error_box(L"LaunchBox Error",
+                       L"The card was removed, but its script file could not be deleted. It may still be running.");
     }
 }
 

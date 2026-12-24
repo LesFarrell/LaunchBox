@@ -11,16 +11,15 @@ bool script_store_resolve_path(const wchar_t *scripts_directory,
                                wchar_t *out_path, size_t out_count);
 
 /* Returns the original base name with a .ps1 extension without a directory. The caller owns it. */
-wchar_t *script_store_filename(const wchar_t *scripts_directory,
-                                      const wchar_t *base_name);
+wchar_t *script_store_filename(const wchar_t *base_name);
 
 /* Fills "<scripts_directory>\python". */
 bool script_store_python_directory(const wchar_t *scripts_directory,
                                    wchar_t *out_path, size_t out_count);
 
-/* Returns the original base name with a .py extension (leaf only, for the python subfolder).
- * The caller owns it. */
-wchar_t *script_store_python_filename(const wchar_t *scripts_directory,
-                                             const wchar_t *base_name);
+/* Returns the original base name with the given extension (leaf only, for the
+ * python subfolder; e.g. ".py" or ".pyw"). The caller owns it. */
+wchar_t *script_store_python_filename(const wchar_t *base_name,
+                                      const wchar_t *extension);
 
 #endif
